@@ -1,0 +1,17 @@
+# Rust build output
+/target
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is intentionally committed (this crate ships a binary).
+
+# IDE / editor
+/.idea/
+/.vscode/
+*.iml
+*.swp
+*~
+
+# OS junk
+.DS_Store
+Thumbs.db

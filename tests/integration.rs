@@ -1,0 +1,228 @@
+//! Library integration tests that drive only the public DefinedCXX API:
+//! source-to-result, source-to-trap, lifetime-reset, and compile-diagnostic
+//! cases from `ACCEPTANCE_TESTS.md`.
+#![forbid(unsafe_code)]
+
+use definedcxx::{Phase, RunError, TrapKind, VmConfig, VmError, compile_source, run_source};
+
+fn value(src: &str) -> i32 {
+    match run_source(src, VmConfig::default()) {
+        Ok(exec) => exec.value,
+        Err(e) => panic!("expected success for {src:?}, got {e}"),
+    }
+}
+
+fn trap(src: &str) -> TrapKind {
+    match run_source(src, VmConfig::default()) {
+        Err(RunError::Runtime(VmError::Trap { kind, .. })) => kind,
+        other => panic!("expected trap for {src:?}, got {other:?}"),
+    }
+}
+
+fn diagnostic_phase(src: &str) -> Phase {
+    match compile_source(src) {
+        Err(d) => d.phase,
+        Ok(_) => panic!("expected a diagnostic for {src:?}"),
+    }
+}
+
+// --- Section 3: source-to-result ---
+
+#[test]
+fn source_to_result_cases() {
+    assert_eq!(value("int main() {}"), 0); // A-01
+    assert_eq!(value("int main() { return 2 + 3 * 4 - 5; }"), 9); // A-02
+    assert_eq!(value("int main() { return -(2 + 3) + +8; }"), 3); // A-03
+    assert_eq!(
+        value("int main() { return (3 < 4) + (4 == 4) + (9 != 9); }"),
+        2
+    ); // A-04
+    assert_eq!(value("int main() { if (-7) return 11; return 22; }"), 11); // A-05
+    assert_eq!(value("int main() { return false && (1 / 0); }"), 0); // A-06
+    assert_eq!(value("int main() { return true || (1 / 0); }"), 1); // A-07
+    assert_eq!(
+        value(
+            "int main() { int i = 0; int total = 0; while (i < 10) { total = total + i; i = i + 1; } return total; }"
+        ),
+        45
+    ); // A-08
+    assert_eq!(
+        value("int main() { int x = 3; { int x = 9; x = x + 1; } return x; }"),
+        3
+    ); // A-09
+    assert_eq!(
+        value("int main() { int a[4] = {10, 20}; return a[0] + a[1] + a[2] + a[3]; }"),
+        30
+    ); // A-10
+    assert_eq!(
+        value("int main() { int a[3]; a[1] = 17; return a[1]; }"),
+        17
+    ); // A-11
+    assert_eq!(
+        value("/* header */ int main() { int a[3] = {1, 2, 3,}; return a[2]; }"),
+        3
+    ); // A-12
+}
+
+// --- Section 4: source-level traps ---
+
+#[test]
+fn trap_cases() {
+    assert_eq!(
+        trap("int main() { return 2147483647 + 1; }"),
+        TrapKind::SignedOverflow
+    ); // T-01
+    assert_eq!(
+        trap("int main() { return -2147483648 - 1; }"),
+        TrapKind::SignedOverflow
+    ); // T-02
+    assert_eq!(
+        trap("int main() { return 50000 * 50000; }"),
+        TrapKind::SignedOverflow
+    ); // T-03
+    assert_eq!(
+        trap("int main() { return -(-2147483648); }"),
+        TrapKind::SignedOverflow
+    ); // T-04
+    assert_eq!(
+        trap("int main() { return 1 / 0; }"),
+        TrapKind::DivisionByZero
+    ); // T-05
+    assert_eq!(
+        trap("int main() { return 1 % 0; }"),
+        TrapKind::RemainderByZero
+    ); // T-06
+    assert_eq!(
+        trap("int main() { return -2147483648 / -1; }"),
+        TrapKind::SignedOverflow
+    ); // T-07
+    assert_eq!(
+        trap("int main() { return -2147483648 % -1; }"),
+        TrapKind::SignedOverflow
+    ); // T-08
+    assert_eq!(
+        trap("int main() { int x; return x; }"),
+        TrapKind::UninitializedRead
+    ); // T-09
+    assert_eq!(
+        trap("int main() { int a[2]; a[0] = 1; return a[1]; }"),
+        TrapKind::UninitializedRead
+    ); // T-10
+    assert_eq!(
+        trap("int main() { int a[2]; a[0]=1; return a[0 - 1]; }"),
+        TrapKind::OutOfBounds
+    ); // T-11
+    assert_eq!(
+        trap("int main() { int a[2]; a[0]=1; return a[2]; }"),
+        TrapKind::OutOfBounds
+    ); // T-12
+    assert_eq!(
+        trap("int main() { int a[2]; a[0 - 1] = 3; return 0; }"),
+        TrapKind::OutOfBounds
+    ); // T-13
+    assert_eq!(
+        trap("int main() { int a[2]; a[2] = 3; return 0; }"),
+        TrapKind::OutOfBounds
+    ); // T-14
+}
+
+// --- Section 5: lifetime-reset cases ---
+
+#[test]
+fn lifetime_reset_cases() {
+    // L-01: scalar declaration inside a loop resets initialization.
+    assert_eq!(
+        trap(
+            "int main() { int i = 0; while (i < 2) { int x; if (i == 0) x = 7; else return x; i = i + 1; } return 0; }"
+        ),
+        TrapKind::UninitializedRead
+    );
+    // L-02: array declaration inside a loop resets every element.
+    assert_eq!(
+        trap(
+            "int main() { int i = 0; while (i < 2) { int a[2]; if (i == 0) a[1] = 9; else return a[1]; i = i + 1; } return 0; }"
+        ),
+        TrapKind::UninitializedRead
+    );
+}
+
+// --- Section 6: compile diagnostics ---
+
+#[test]
+fn diagnostic_cases() {
+    assert_eq!(diagnostic_phase(""), Phase::Parse); // D-01
+    assert_eq!(diagnostic_phase("int main() { @ }"), Phase::Lexical); // D-02
+    assert_eq!(
+        diagnostic_phase("int main() { /* unterminated"),
+        Phase::Lexical
+    ); // D-03
+    assert_eq!(diagnostic_phase("int other() {}"), Phase::Parse); // D-04
+    assert_eq!(
+        diagnostic_phase("int main() {} int main() {}"),
+        Phase::Parse
+    ); // D-05
+    assert_eq!(diagnostic_phase("int main() { return 1 }"), Phase::Parse); // D-06
+    assert_eq!(
+        diagnostic_phase("int main() { return x; }"),
+        Phase::Semantic
+    ); // D-07
+    assert_eq!(
+        diagnostic_phase("int main() { int x; int x; }"),
+        Phase::Semantic
+    ); // D-08
+    assert_eq!(
+        diagnostic_phase("int main() { int x; return x[0]; }"),
+        Phase::Semantic
+    ); // D-09
+    assert_eq!(
+        diagnostic_phase("int main() { int a[2]; return a; }"),
+        Phase::Semantic
+    ); // D-10
+    assert_eq!(
+        diagnostic_phase("int main() { int a[0]; }"),
+        Phase::Semantic
+    ); // D-11
+    assert_eq!(
+        diagnostic_phase("int main() { int a[2] = {1, 2, 3}; }"),
+        Phase::Semantic
+    ); // D-12
+    assert_eq!(
+        diagnostic_phase("int main() { int x = {1}; }"),
+        Phase::Semantic
+    ); // D-13
+    assert_eq!(
+        diagnostic_phase("int main() { int a[2] = 3; }"),
+        Phase::Semantic
+    ); // D-14
+    // D-15: documented rule — `2147483648` as a bare literal is a semantic
+    // out-of-range error; larger magnitudes are lexical.
+    assert_eq!(
+        diagnostic_phase("int main() { return 2147483648; }"),
+        Phase::Semantic
+    );
+    assert_eq!(
+        diagnostic_phase("int main() { return 9999999999; }"),
+        Phase::Lexical
+    );
+}
+
+// --- Section 8: fuel ---
+
+#[test]
+fn fuel_exhaustion_is_a_trap() {
+    let src = "int main() { int i = 0; while (i < 1000000000) { i = i + 1; } return i; }";
+    match run_source(src, VmConfig { fuel: 100 }) {
+        Err(RunError::Runtime(VmError::Trap { kind, .. })) => {
+            assert_eq!(kind, TrapKind::FuelExhausted);
+        }
+        other => panic!("expected fuel trap, got {other:?}"),
+    }
+}
+
+#[test]
+fn determinism_across_runs() {
+    let src = "int main() { int i = 0; while (i < 100) { i = i + 1; } return i; }";
+    let a = run_source(src, VmConfig::default()).expect("run a");
+    let b = run_source(src, VmConfig::default()).expect("run b");
+    assert_eq!(a, b);
+}

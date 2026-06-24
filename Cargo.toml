@@ -1,0 +1,27 @@
+[package]
+name = "definedcxx"
+version = "0.1.0"
+edition = "2024"
+authors = ["Aleksandr Pavlov <ckidoz@gmail.com>"]
+rust-version = "1.96"
+license = "MIT"
+description = "DefinedCXX: a safe-Rust, end-to-end checked compiler and reference VM for a small C++-shaped language subset."
+repository = "https://github.com/kidoz/defined-cxx"
+readme = "README.md"
+keywords = ["compiler", "interpreter", "cpp", "safety", "bytecode"]
+categories = ["compilers"]
+
+[lib]
+name = "definedcxx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "defcxx"
+path = "src/main.rs"
+
+[dependencies]
+
+# Release builds must not depend on debug-only overflow checks; all source
+# arithmetic is explicitly checked in the VM regardless of this setting.
+[profile.release]
+overflow-checks = false
