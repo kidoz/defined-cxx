@@ -1,0 +1,6 @@
+// DefinedCXX bundled <iostream> intrinsic prelude.
+//
+// This is NOT the real C++ standard library. It declares the small intrinsic
+// surface (std::cout, std::endl, operator<<) that the DefinedCXX compiler
+// recognizes specially and the reference VM implements safely. Filled in by the
+// iostream-intrinsics stage; for now it expands to nothing executable.

@@ -12,7 +12,7 @@
 //! - `3`: a runtime safety trap or an execution-limit trap.
 #![forbid(unsafe_code)]
 
-use definedcxx::{RunError, VmConfig, compile_source, verifier, vm};
+use definedcxx::{VmConfig, VmError, compile_preprocessed, preprocess, verifier, vm};
 use std::process::ExitCode;
 
 const VERSION_LINE: &str = "defcxx 0.1.0";
@@ -49,11 +49,22 @@ fn run(args: &[String]) -> i32 {
         }
     };
 
-    // Compile (lex + parse + semantic analysis).
-    let program = match compile_source(&source) {
-        Ok(p) => p,
+    // Preprocess (`#include` expansion). Preprocess diagnostics are in the user
+    // file's coordinates and render against the original source.
+    let pp = match preprocess(&options.path, &source) {
+        Ok(pp) => pp,
         Err(diag) => {
             eprintln!("{}", diag.render(&options.path, &source));
+            return 2;
+        }
+    };
+
+    // Compile (lex + parse + semantic analysis) over the combined source.
+    // Downstream spans are in combined coordinates, so render via `pp`.
+    let program = match compile_preprocessed(&pp) {
+        Ok(p) => p,
+        Err(diag) => {
+            eprintln!("{}", pp.render(&diag));
             return 2;
         }
     };
@@ -68,10 +79,8 @@ fn run(args: &[String]) -> i32 {
         return 0;
     }
 
-    // Execute via the library's verify+run entry point, but reuse the already
-    // compiled program for the optional bytecode dump above.
     if let Err(e) = verifier::verify(&program) {
-        eprintln!("{}", RunError::Invalid(e).render(&options.path, &source));
+        eprintln!("{}: internal bytecode error: {e}", options.path);
         return 2;
     }
     match vm::run(&program, options.vm_config()) {
@@ -79,10 +88,19 @@ fn run(args: &[String]) -> i32 {
             println!("program returned {}", exec.value);
             0
         }
-        Err(err) => {
-            let run_error = RunError::Runtime(err);
-            eprintln!("{}", run_error.render(&options.path, &source));
-            run_error.exit_code()
+        Err(VmError::Trap { kind, span }) => {
+            let label = if kind.is_resource_limit() {
+                "resource limit"
+            } else {
+                "runtime trap"
+            };
+            eprintln!("{}", pp.render_at(span, label, kind.message()));
+            // Both source-level traps and resource limits map to exit code 3.
+            3
+        }
+        Err(VmError::Internal { message, span }) => {
+            eprintln!("{}", pp.render_at(span, "internal error", &message));
+            2
         }
     }
 }

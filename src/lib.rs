@@ -16,6 +16,8 @@ pub mod compiler;
 pub mod diagnostic;
 pub mod lexer;
 pub mod parser;
+pub mod prelude;
+pub mod preprocess;
 pub mod span;
 pub mod token;
 pub mod verifier;
@@ -23,26 +25,38 @@ pub mod vm;
 
 pub use bytecode::BytecodeProgram;
 pub use diagnostic::{Diagnostic, Phase};
+pub use preprocess::{Preprocessed, preprocess};
 pub use span::Span;
 pub use verifier::BytecodeValidationError;
 pub use vm::{Execution, TrapKind, VmConfig, VmError};
 
 use std::fmt;
 
+/// Compiles already-preprocessed source to checked bytecode, or returns the
+/// first source [`Diagnostic`] (whose span is in combined-source coordinates;
+/// render it with [`Preprocessed::render`]).
+pub fn compile_preprocessed(pp: &Preprocessed) -> Result<BytecodeProgram, Diagnostic> {
+    compiler::compile(pp.source())
+}
+
 /// Compiles source text to checked bytecode, or returns the first source
 /// [`Diagnostic`].
 ///
-/// This runs the lexer, parser, and semantic/lowering pass. The returned
-/// program has not yet been verified; prefer [`run_source`] for execution, which
-/// verifies before running.
+/// This preprocesses (`#include` expansion), then runs the lexer, parser, and
+/// semantic/lowering pass. The returned program has not yet been verified;
+/// prefer [`run_source`] for execution, which verifies before running. The
+/// input is labeled `<input>`; use [`preprocess`] + [`compile_preprocessed`]
+/// when you need origin-accurate diagnostic rendering.
 pub fn compile_source(source: &str) -> Result<BytecodeProgram, Diagnostic> {
-    compiler::compile(source)
+    let pp = preprocess::preprocess("<input>", source)?;
+    compiler::compile(pp.source())
 }
 
-/// Compiles, verifies, and executes source text, returning the `i32` result or a
+/// Compiles, verifies, and executes source text, returning the result or a
 /// categorized [`RunError`].
 pub fn run_source(source: &str, config: VmConfig) -> Result<Execution, RunError> {
-    let program = compiler::compile(source).map_err(RunError::Compile)?;
+    let pp = preprocess::preprocess("<input>", source).map_err(RunError::Compile)?;
+    let program = compiler::compile(pp.source()).map_err(RunError::Compile)?;
     verifier::verify(&program).map_err(RunError::Invalid)?;
     vm::run(&program, config).map_err(RunError::Runtime)
 }
