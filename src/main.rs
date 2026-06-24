@@ -15,7 +15,7 @@
 use definedcxx::{VmConfig, VmError, compile_preprocessed, preprocess, verifier, vm};
 use std::process::ExitCode;
 
-const VERSION_LINE: &str = "defcxx 0.1.0";
+const VERSION_LINE: &str = "defcxx 0.2.0";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

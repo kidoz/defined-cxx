@@ -3,6 +3,7 @@
 [![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg?logo=rust)](https://www.rust-lang.org)
 [![Edition: 2024](https://img.shields.io/badge/edition-2024-orange.svg?logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Version: 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)](CHANGELOG.md)
 
 DefinedCXX is an experimental, **C++20+-direction** compiler and reference VM written
 in **safe Rust** (`#![forbid(unsafe_code)]`, zero third-party dependencies). It accepts a
@@ -10,9 +11,10 @@ small, deliberately documented C++-shaped subset and demonstrates that covered
 source-level *undefined* operations can become deterministic diagnostics or traps instead
 of being handed to unchecked host behavior.
 
-> DefinedCXX is **not** a full C++20 compiler. It implements a tiny subset (one `int
-> main()`, `int` scalars and arrays, arithmetic, comparisons, `if`/`while`). See
-> [Non-goals](#non-goals).
+> DefinedCXX is **not** a full C++20 compiler. It implements a small subset — multiple
+> functions, `int`/`char`, arrays, arithmetic, control flow, and `std::cout` output via a
+> bundled `<iostream>` — with every covered undefined operation turned into a diagnostic
+> or trap. See [Non-goals](#non-goals).
 
 ## The guarantee
 
@@ -20,7 +22,7 @@ For an **accepted** source program, the reference VM does exactly one of:
 
 1. executes per the documented subset semantics and returns an `i32`;
 2. rejects the program with a lexical, parse, or semantic diagnostic;
-3. stops at a documented resource limit (instruction fuel); or
+3. stops at a documented resource limit (instruction fuel, call depth, or output size); or
 4. **traps before** performing a covered operation that would be undefined in ordinary
    C++ — signed overflow, division/remainder by zero, an uninitialized read, or an
    out-of-bounds array access.
@@ -34,10 +36,15 @@ boundary.
 
 ```sh
 cargo build --release
+./target/release/defcxx examples/hello.cpp        # -> Hello, world!
+./target/release/defcxx examples/factorial.cpp    # -> 5! = 120
 ./target/release/defcxx examples/sum.cpp          # -> program returned 28
 ./target/release/defcxx --check examples/sum.cpp  # -> accepted: examples/sum.cpp
 ./target/release/defcxx --emit-bytecode examples/sum.cpp
 ```
+
+Program `std::cout` output is written to stdout; the `program returned N` line is a tool
+diagnostic on stderr, so piping program output stays clean.
 
 Trapping examples (each exits with code `3`):
 
@@ -68,36 +75,49 @@ OPTIONS:
 
 ## Supported language subset
 
-- One translation unit: `int main() { ... }` (no parameters, includes, or other
-  functions).
-- Types: signed 32-bit `int` only; `true`/`false` are `int` `1`/`0`.
-- Locals: scalar `int` and fixed-length `int[N]` arrays (positive `N`); reads of
-  uninitialized scalars or elements trap. Declarations restart a local's lifetime each
+- **Functions:** a required `int main()`, plus additional `int`/`char`/`void` functions
+  with parameters, prototypes, and calls; recursion and mutual recursion (a checked call
+  stack with a configurable depth limit). Non-`void`, non-`main` functions must return on
+  every path; `main` falls through to `return 0`.
+- **Types:** signed 32-bit `int` and `char` (an integer character value that promotes to
+  `int` in arithmetic); `true`/`false` are `int` `1`/`0`.
+- **Locals:** scalar `int`/`char` and fixed-length `int[N]` arrays (positive `N`); reads
+  of uninitialized scalars or elements trap. Declarations restart a local's lifetime each
   time control reaches them (including inside loops).
-- Expressions: integer literals, `true`/`false`, scalar and array reads, parentheses,
-  unary `+ - !`, `* / %`, `+ -`, `< <= > >=`, `== !=`, and short-circuiting `&& ||`, with
+- **Literals:** decimal integers, character literals (`'a'`, `'\n'`, `'\0'`, …), and
+  string literals (`"..."` with `\n \t \r \\ \" \' \0`).
+- **Expressions:** the above literals, scalar/array reads, calls, parentheses, unary
+  `+ - !`, `* / %`, `+ -`, `< <= > >=`, `== !=`, and short-circuiting `&& ||`, with
   conventional C++ precedence. Comparisons and logical results normalize to `0`/`1`.
-- Statements: blocks, declarations, assignments, expression statements, `return`,
-  `if`/`else` (nearest-`if` dangling-else), `while`, and the empty statement.
-- Integer-literal boundary: `2147483648` is accepted only as the operand of unary `-`
+- **Statements:** blocks, declarations, assignments, expression statements, `return`
+  (with or without a value), `if`/`else` (nearest-`if` dangling-else), `while`, and the
+  empty statement.
+- **Preprocessor:** `#include <iostream>` / `#include "..."` of the bundled headers only
+  (no macros or conditionals).
+- **Output:** `std::cout << ...` of strings, `int` (decimal), and `char`, plus
+  `std::endl`, chained left-to-right. These are compiler intrinsics enabled by
+  `#include <iostream>`; output is captured deterministically and size-bounded.
+- **Integer-literal boundary:** `2147483648` is accepted only as the operand of unary `-`
   (yielding `-2147483648`); any other literal outside the `i32` range is rejected.
 
 All source arithmetic uses explicit checked semantics; release and debug behavior agree.
 
 ## Pipeline
 
-`source → lexer → parser → AST → semantic analysis → checked bytecode → verifier → VM`.
-The VM never trusts arbitrary bytecode: a structural verifier validates locals, jump
-targets, and operand-stack discipline before execution.
+`source → preprocessor → lexer → parser → AST → semantic analysis → checked bytecode →
+verifier → VM`. The VM never trusts arbitrary bytecode: a structural verifier validates
+locals, jump/call targets, string-pool indices, and operand-stack discipline before
+execution.
 
 ## Non-goals
 
-For 0.1.0 there is intentionally **no**: preprocessor/includes/macros; functions other
-than `main`; floating point or other scalar types; pointers, references, casts, or dynamic
-allocation; structs/classes, templates, exceptions, or the standard library; native
-backends (LLVM/Cranelift/Wasm); FFI, inline assembly, or binary plugins. Unsupported
-constructs are diagnosed, not partially interpreted. See
-[`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md).
+Intentionally **not** supported: macros / `#define` / conditional compilation; real system
+headers; floating point or other scalar types; general pointers, references, or casts;
+dynamic allocation; structs/classes, templates, exceptions, or the broader standard
+library; `cin`/input; general operator overloading or user namespaces (`std::cout` and
+`operator<<` are intrinsics, not a stream library); native backends (LLVM/Cranelift/Wasm);
+FFI, inline assembly, or binary plugins. Unsupported constructs are diagnosed, not
+partially interpreted.
 
 ## Development
 

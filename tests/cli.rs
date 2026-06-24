@@ -48,7 +48,7 @@ fn run_source_file(content: &str, extra: &[&str]) -> Output {
 fn version_exits_zero() {
     let out = run(&["--version"]);
     assert_eq!(code(&out), 0);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "defcxx 0.1.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "defcxx 0.2.0");
 }
 
 #[test]

@@ -3,6 +3,42 @@
 All notable changes to DefinedCXX are documented here. This project adheres to semantic
 versioning for its public library API and CLI contract.
 
+## 0.2.0 — base C++ with bundled headers
+
+Extends the MVP toward base C++: a preprocessor, user-defined functions, `char` and string
+literals, and `std::cout` output via a bundled `<iostream>`. All 0.1.0 guarantees hold;
+new runtime surfaces are bounded, deterministic resource limits.
+
+### Added
+
+- **Preprocessor:** `#include <name>` / `#include "name"` expansion of a bundled intrinsic
+  prelude, with a source map so diagnostics and traps render against the right origin
+  (user file vs header). Unknown headers, unsupported directives, and include cycles are
+  diagnostics. No macros or conditionals.
+- **Functions:** multiple functions with `int`/`char`/`void` returns, parameters,
+  prototypes, and calls; recursion and mutual recursion. A VM call stack with a
+  configurable max depth (`CallDepthExceeded`). Definite-return checking for non-`void`,
+  non-`main` functions.
+- **`char` type and literals:** `char` variables/params/returns (promoting to `int` in
+  arithmetic) and character literals with escapes.
+- **String literals:** `"..."` with escapes, interned into a per-program string pool.
+- **`<iostream>` intrinsics:** `std::cout << ...` for strings, `int`, and `char`, plus
+  `std::endl`, chained left-to-right; `<<` and `::` tokens and qualified-name parsing.
+  `std::cout` requires `#include <iostream>`. Output is captured in the VM, size-bounded
+  (`OutputLimitExceeded`), and written to stdout by the CLI (the return-value line moves to
+  stderr).
+- New ops (`call`, `return_void`, `print_int`/`print_char`/`print_str`), verifier checks
+  for call targets/arity and string-pool indices, and `Execution::output`.
+- Examples `hello.cpp` and `factorial.cpp`.
+
+### Changed
+
+- `BytecodeProgram` is now a set of functions plus a string pool (was a single code/locals
+  pair). `Execution` carries captured `output`. `VmConfig` gains `max_call_depth` and
+  `max_output_bytes`.
+- With functions first-class, a lone non-`main` function or a duplicate `main` is a
+  semantic error (was a parse error); both are still rejected with exit code `2`.
+
 ## 0.1.0 — initial MVP
 
 First end-to-end release: a safe-Rust checked compiler and reference VM for a small,
