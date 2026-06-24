@@ -114,6 +114,13 @@ pub enum Op {
     Return,
     /// Return from a `void` function without a value.
     ReturnVoid,
+
+    /// Pop an `int` and append its decimal text to the output buffer.
+    PrintInt,
+    /// Pop a value and append its low byte (a character) to the output buffer.
+    PrintChar,
+    /// Append the pooled string at `index` to the output buffer.
+    PrintStr(usize),
 }
 
 impl Op {
@@ -128,7 +135,8 @@ impl Op {
             | Op::LoadScalar(_)
             | Op::ResetLocal(_)
             | Op::Jump(_)
-            | Op::ReturnVoid => 0,
+            | Op::ReturnVoid
+            | Op::PrintStr(_) => 0,
             Op::Pop
             | Op::ToBool
             | Op::StoreScalar(_)
@@ -136,7 +144,9 @@ impl Op {
             | Op::Neg
             | Op::JumpIfFalse(_)
             | Op::JumpIfTrue(_)
-            | Op::Return => 1,
+            | Op::Return
+            | Op::PrintInt
+            | Op::PrintChar => 1,
             Op::StoreArray(_)
             | Op::Add
             | Op::Sub
@@ -167,7 +177,10 @@ impl Op {
             | Op::JumpIfTrue(_)
             | Op::Return
             | Op::ReturnVoid
-            | Op::Call { .. } => 0,
+            | Op::Call { .. }
+            | Op::PrintInt
+            | Op::PrintChar
+            | Op::PrintStr(_) => 0,
             Op::ConstI32(_)
             | Op::ToBool
             | Op::LoadScalar(_)
@@ -235,6 +248,9 @@ impl Op {
             Op::Call { .. } => "call",
             Op::Return => "return",
             Op::ReturnVoid => "return_void",
+            Op::PrintInt => "print_int",
+            Op::PrintChar => "print_char",
+            Op::PrintStr(_) => "print_str",
         }
     }
 }
@@ -284,6 +300,8 @@ pub struct BytecodeProgram {
     pub functions: Vec<Function>,
     /// Index into [`functions`](BytecodeProgram::functions) of `int main()`.
     pub main: usize,
+    /// The string-literal pool, indexed by [`Op::PrintStr`].
+    pub strings: Vec<Vec<u8>>,
 }
 
 impl BytecodeProgram {
@@ -294,6 +312,12 @@ impl BytecodeProgram {
     #[must_use]
     pub fn dump(&self) -> String {
         let mut out = String::new();
+        if !self.strings.is_empty() {
+            out.push_str("strings:\n");
+            for (i, s) in self.strings.iter().enumerate() {
+                let _ = writeln!(out, "  {i:>4}: {:?}", String::from_utf8_lossy(s));
+            }
+        }
         for (fi, func) in self.functions.iter().enumerate() {
             let ret = if func.returns_value { "int" } else { "void" };
             let marker = if fi == self.main { " [main]" } else { "" };
@@ -327,6 +351,9 @@ impl BytecodeProgram {
                     Op::Call { func, argc } => {
                         let name = self.functions.get(func).map_or("?", |f| f.name.as_str());
                         let _ = write!(line, " {name}/{argc}");
+                    }
+                    Op::PrintStr(idx) => {
+                        let _ = write!(line, " S{idx}");
                     }
                     _ => {}
                 }
@@ -391,6 +418,7 @@ mod tests {
                 ],
             }],
             main: 0,
+            strings: Vec::new(),
         };
         let a = prog.dump();
         let b = prog.dump();

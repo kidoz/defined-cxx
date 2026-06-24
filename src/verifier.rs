@@ -43,6 +43,13 @@ pub enum BytecodeValidationError {
         /// The argument count supplied.
         found: usize,
     },
+    /// A `print_str` references a non-existent string-pool index.
+    InvalidString {
+        /// The instruction.
+        at: usize,
+        /// The out-of-range string index.
+        index: usize,
+    },
     /// An instruction references a local index that does not exist.
     InvalidLocal {
         /// The instruction.
@@ -102,6 +109,9 @@ impl fmt::Display for BytecodeValidationError {
                 expected,
                 found,
             } => write!(f, "call at {at} passes {found} args, expected {expected}"),
+            BytecodeValidationError::InvalidString { at, index } => {
+                write!(f, "invalid string index S{index} referenced at {at}")
+            }
             BytecodeValidationError::InvalidLocal { at, local } => {
                 write!(f, "invalid local L{local} referenced at {at}")
             }
@@ -179,6 +189,9 @@ fn structural_pass(
                         found: argc,
                     });
                 }
+            }
+            Op::PrintStr(index) if index >= program.strings.len() => {
+                return Err(BytecodeValidationError::InvalidString { at, index });
             }
             _ => {}
         }
@@ -332,6 +345,7 @@ mod tests {
                 code: ops.into_iter().map(instr).collect(),
             }],
             main: 0,
+            strings: Vec::new(),
         }
     }
 

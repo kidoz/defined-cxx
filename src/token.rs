@@ -106,6 +106,10 @@ pub enum TokenKind {
     AmpAmp,
     /// `||`
     PipePipe,
+    /// `<<` (stream output operator)
+    Shl,
+    /// `::` (scope resolution, e.g. `std::cout`)
+    ColonColon,
 
     /// Synthetic end-of-input marker with a zero-width span.
     Eof,
@@ -169,6 +173,8 @@ impl TokenKind {
             TokenKind::Ne => "`!=`",
             TokenKind::AmpAmp => "`&&`",
             TokenKind::PipePipe => "`||`",
+            TokenKind::Shl => "`<<`",
+            TokenKind::ColonColon => "`::`",
             TokenKind::Eof => "end of input",
         }
     }

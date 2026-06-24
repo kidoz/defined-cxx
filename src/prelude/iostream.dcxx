@@ -1,6 +1,14 @@
 // DefinedCXX bundled <iostream> intrinsic prelude.
 //
-// This is NOT the real C++ standard library. It declares the small intrinsic
-// surface (std::cout, std::endl, operator<<) that the DefinedCXX compiler
-// recognizes specially and the reference VM implements safely. Filled in by the
-// iostream-intrinsics stage; for now it expands to nothing executable.
+// This is NOT the real C++ standard library. Including it enables a small set of
+// compiler intrinsics that the DefinedCXX reference VM implements safely:
+//
+//   std::cout            - the output stream
+//   std::endl            - a newline
+//   std::cout << value   - writes an int (decimal), a char, or a string literal
+//                          to captured output; chains left-to-right
+//
+// `operator<<` here is a compiler intrinsic, not general operator overloading,
+// and `std` is not a general namespace. Output is captured deterministically and
+// bounded by a configurable size limit. This header expands to no code; its only
+// effect is to bring the intrinsics into scope.

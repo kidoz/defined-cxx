@@ -36,7 +36,7 @@ use std::fmt;
 /// first source [`Diagnostic`] (whose span is in combined-source coordinates;
 /// render it with [`Preprocessed::render`]).
 pub fn compile_preprocessed(pp: &Preprocessed) -> Result<BytecodeProgram, Diagnostic> {
-    compiler::compile(pp.source())
+    compiler::compile_with(pp.source(), pp.included("iostream"))
 }
 
 /// Compiles source text to checked bytecode, or returns the first source
@@ -49,14 +49,15 @@ pub fn compile_preprocessed(pp: &Preprocessed) -> Result<BytecodeProgram, Diagno
 /// when you need origin-accurate diagnostic rendering.
 pub fn compile_source(source: &str) -> Result<BytecodeProgram, Diagnostic> {
     let pp = preprocess::preprocess("<input>", source)?;
-    compiler::compile(pp.source())
+    compiler::compile_with(pp.source(), pp.included("iostream"))
 }
 
 /// Compiles, verifies, and executes source text, returning the result or a
 /// categorized [`RunError`].
 pub fn run_source(source: &str, config: VmConfig) -> Result<Execution, RunError> {
     let pp = preprocess::preprocess("<input>", source).map_err(RunError::Compile)?;
-    let program = compiler::compile(pp.source()).map_err(RunError::Compile)?;
+    let program =
+        compiler::compile_with(pp.source(), pp.included("iostream")).map_err(RunError::Compile)?;
     verifier::verify(&program).map_err(RunError::Invalid)?;
     vm::run(&program, config).map_err(RunError::Runtime)
 }

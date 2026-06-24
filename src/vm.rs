@@ -31,6 +31,8 @@ pub enum TrapKind {
     FuelExhausted,
     /// The maximum call-stack depth was reached.
     CallDepthExceeded,
+    /// The program produced more output than the configured limit.
+    OutputLimitExceeded,
 }
 
 impl TrapKind {
@@ -45,13 +47,17 @@ impl TrapKind {
             TrapKind::OutOfBounds => "array index out of bounds",
             TrapKind::FuelExhausted => "execution-fuel limit exhausted",
             TrapKind::CallDepthExceeded => "maximum call depth exceeded",
+            TrapKind::OutputLimitExceeded => "output-size limit exceeded",
         }
     }
 
     /// Whether this trap is a resource limit rather than source-level UB.
     #[must_use]
     pub fn is_resource_limit(self) -> bool {
-        matches!(self, TrapKind::FuelExhausted | TrapKind::CallDepthExceeded)
+        matches!(
+            self,
+            TrapKind::FuelExhausted | TrapKind::CallDepthExceeded | TrapKind::OutputLimitExceeded
+        )
     }
 }
 
@@ -101,6 +107,9 @@ pub struct VmConfig {
     /// The maximum number of simultaneously active call frames. Exceeding it is
     /// a [`TrapKind::CallDepthExceeded`] resource limit, not source UB.
     pub max_call_depth: usize,
+    /// The maximum number of output bytes the program may produce. Exceeding it
+    /// is a [`TrapKind::OutputLimitExceeded`] resource limit.
+    pub max_output_bytes: usize,
 }
 
 impl Default for VmConfig {
@@ -108,18 +117,21 @@ impl Default for VmConfig {
         Self {
             fuel: 10_000_000,
             max_call_depth: 1024,
+            max_output_bytes: 1 << 20,
         }
     }
 }
 
 /// The result of a successful execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Execution {
     /// The `i32` value returned by `main`.
     pub value: i32,
     /// The number of instructions dispatched (deterministic for a given input
     /// and fuel).
     pub steps: u64,
+    /// The bytes written to `std::cout` during execution, in order.
+    pub output: Vec<u8>,
 }
 
 /// One local's runtime storage.
@@ -158,6 +170,9 @@ struct Vm<'a> {
     remaining_fuel: u64,
     executed: u64,
     max_call_depth: usize,
+    /// Captured `std::cout` output, shared across all frames.
+    output: Vec<u8>,
+    max_output_bytes: usize,
 }
 
 /// Builds fresh, uninitialized local storage from a function's metadata.
@@ -190,7 +205,18 @@ impl<'a> Vm<'a> {
             remaining_fuel: config.fuel,
             executed: 0,
             max_call_depth: config.max_call_depth,
+            output: Vec::new(),
+            max_output_bytes: config.max_output_bytes,
         }
+    }
+
+    /// Appends `bytes` to the output buffer, trapping if the limit is exceeded.
+    fn write_output(&mut self, bytes: &[u8], span: Span) -> Result<(), VmError> {
+        if self.output.len() + bytes.len() > self.max_output_bytes {
+            return Err(trap(TrapKind::OutputLimitExceeded, span));
+        }
+        self.output.extend_from_slice(bytes);
+        Ok(())
     }
 
     fn pop(&mut self, span: Span) -> Result<i32, VmError> {
@@ -362,6 +388,27 @@ impl<'a> Vm<'a> {
                         return Ok(exec);
                     }
                 }
+                Op::PrintInt => {
+                    let v = self.pop(span)?;
+                    let text = v.to_string();
+                    self.write_output(text.as_bytes(), span)?;
+                    self.pc += 1;
+                }
+                Op::PrintChar => {
+                    let v = self.pop(span)?;
+                    self.write_output(&[v as u8], span)?;
+                    self.pc += 1;
+                }
+                Op::PrintStr(idx) => {
+                    // Cloned out of the pool to avoid borrowing `self` immutably
+                    // and mutably at once; verification bounds the index.
+                    let bytes = match self.program.strings.get(idx) {
+                        Some(s) => s.clone(),
+                        None => return Err(self.internal("missing string in pool", span)),
+                    };
+                    self.write_output(&bytes, span)?;
+                    self.pc += 1;
+                }
             }
         }
     }
@@ -413,6 +460,7 @@ impl<'a> Vm<'a> {
             None => Some(Execution {
                 value: value.unwrap_or(0),
                 steps: self.executed,
+                output: std::mem::take(&mut self.output),
             }),
             Some(frame) => {
                 self.code = frame.code;

@@ -464,7 +464,7 @@ impl<'a> Parser<'a> {
     }
 
     fn relational(&mut self) -> Result<Expr, Diagnostic> {
-        let mut lhs = self.additive()?;
+        let mut lhs = self.shift()?;
         loop {
             let op = match self.kind() {
                 TokenKind::Lt => BinOp::Lt,
@@ -474,8 +474,20 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.bump();
-            let rhs = self.additive()?;
+            let rhs = self.shift()?;
             lhs = binary(op, lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    /// Shift level: `<<` (stream output). Sits between relational and additive,
+    /// matching C++ precedence; left-associative.
+    fn shift(&mut self) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.additive()?;
+        while self.at(TokenKind::Shl) {
+            self.bump();
+            let rhs = self.additive()?;
+            lhs = binary(BinOp::Shl, lhs, rhs);
         }
         Ok(lhs)
     }
@@ -559,6 +571,17 @@ impl<'a> Parser<'a> {
             TokenKind::Ident => {
                 self.bump();
                 let name = self.text(tok.span).to_string();
+                if self.at(TokenKind::ColonColon) {
+                    self.bump();
+                    let member = self.expect(TokenKind::Ident, "a name after `::`")?;
+                    return Ok(Expr::new(
+                        ExprKind::Qualified {
+                            namespace: name,
+                            name: self.text(member.span).to_string(),
+                        },
+                        tok.span.join(member.span),
+                    ));
+                }
                 if self.at(TokenKind::LBracket) {
                     self.bump();
                     let index = self.parse_expr()?;

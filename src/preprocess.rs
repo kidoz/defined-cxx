@@ -11,12 +11,14 @@
 
 use crate::diagnostic::{self, Diagnostic, Phase};
 use crate::span::Span;
+use std::collections::HashSet;
 
 /// The result of preprocessing: the combined source plus a map back to origins.
 #[derive(Debug)]
 pub struct Preprocessed {
     combined: String,
     map: SourceMap,
+    headers: HashSet<String>,
 }
 
 impl Preprocessed {
@@ -25,6 +27,12 @@ impl Preprocessed {
     #[must_use]
     pub fn source(&self) -> &str {
         &self.combined
+    }
+
+    /// Whether the named bundled header (e.g. `"iostream"`) was included.
+    #[must_use]
+    pub fn included(&self, name: &str) -> bool {
+        self.headers.contains(name)
     }
 
     /// Renders a located message (a diagnostic or a runtime trap) by resolving
@@ -98,6 +106,7 @@ pub fn preprocess(file_label: &str, source: &str) -> Result<Preprocessed, Diagno
         origins: Vec::new(),
         segments: Vec::new(),
         combined: String::new(),
+        headers: HashSet::new(),
     };
     let root = builder.add_origin(file_label, source);
     let mut stack = vec![root];
@@ -108,6 +117,7 @@ pub fn preprocess(file_label: &str, source: &str) -> Result<Preprocessed, Diagno
             origins: builder.origins,
             segments: builder.segments,
         },
+        headers: builder.headers,
     })
 }
 
@@ -115,6 +125,7 @@ struct Builder {
     origins: Vec<Origin>,
     segments: Vec<Segment>,
     combined: String,
+    headers: HashSet<String>,
 }
 
 impl Builder {
@@ -212,6 +223,7 @@ impl Builder {
                 span,
             ));
         }
+        self.headers.insert(name.to_string());
         let header_id = self.add_origin(&label, header_text);
         stack.push(header_id);
         self.expand(header_id, stack)?;

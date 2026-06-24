@@ -23,6 +23,8 @@ pub enum Type {
     /// `const char*`: an opaque string-literal handle usable only as an output
     /// (`std::cout <<`) operand. Not a general pointer.
     ConstCharPtr,
+    /// The `std::cout` output-stream intrinsic type (the result of `<<`).
+    Ostream,
 }
 
 /// A function parameter.
@@ -102,6 +104,8 @@ pub enum BinOp {
     And,
     /// `||` (short-circuiting)
     Or,
+    /// `<<` (stream output; only valid with `std::cout`)
+    Shl,
 }
 
 /// An expression node.
@@ -163,6 +167,13 @@ pub enum ExprKind {
         name: String,
         /// The argument expressions, in order.
         args: Vec<Expr>,
+    },
+    /// A scope-qualified name such as `std::cout` or `std::endl`.
+    Qualified {
+        /// The namespace part (e.g. `std`).
+        namespace: String,
+        /// The member name (e.g. `cout`).
+        name: String,
     },
 }
 

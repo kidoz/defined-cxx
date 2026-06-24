@@ -85,7 +85,11 @@ fn run(args: &[String]) -> i32 {
     }
     match vm::run(&program, options.vm_config()) {
         Ok(exec) => {
-            println!("program returned {}", exec.value);
+            // Program `std::cout` output goes to stdout; the return value is a
+            // tool diagnostic on stderr so piped output stays clean.
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(&exec.output);
+            eprintln!("program returned {}", exec.value);
             0
         }
         Err(VmError::Trap { kind, span }) => {

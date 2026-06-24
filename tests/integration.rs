@@ -5,6 +5,14 @@
 
 use definedcxx::{Phase, RunError, TrapKind, VmConfig, VmError, compile_source, run_source};
 
+/// Runs a program and returns its captured `std::cout` output as a string.
+fn output(src: &str) -> String {
+    match run_source(src, VmConfig::default()) {
+        Ok(exec) => String::from_utf8(exec.output).expect("utf8 output"),
+        Err(e) => panic!("expected success for {src:?}, got {e}"),
+    }
+}
+
 fn value(src: &str) -> i32 {
     match run_source(src, VmConfig::default()) {
         Ok(exec) => exec.value,
@@ -359,6 +367,57 @@ fn string_literal_use_rejected_for_now() {
         diagnostic_phase("int main() { return \"hi\"; }"),
         Phase::Semantic
     );
+}
+
+// --- 0.2.0: <iostream> output ---
+
+#[test]
+fn cout_hello_world() {
+    let src = "#include <iostream>\nint main() { std::cout << \"Hello, world!\\n\"; return 0; }";
+    assert_eq!(output(src), "Hello, world!\n");
+}
+
+#[test]
+fn cout_chains_strings_ints_and_endl() {
+    let src =
+        "#include <iostream>\nint main() { std::cout << \"sum=\" << 28 << std::endl; return 0; }";
+    assert_eq!(output(src), "sum=28\n");
+}
+
+#[test]
+fn cout_prints_char_as_character() {
+    let src = "#include <iostream>\nint main() { char c = 'A'; std::cout << c << 66; return 0; }";
+    // 'A' prints as the character, 66 prints as the number.
+    assert_eq!(output(src), "A66");
+}
+
+#[test]
+fn cout_from_helper_function() {
+    let src = "#include <iostream>\nvoid greet() { std::cout << \"hi\"; } int main() { greet(); greet(); return 0; }";
+    assert_eq!(output(src), "hihi");
+}
+
+#[test]
+fn cout_requires_include() {
+    // Without `#include <iostream>`, `std::cout` is not in scope.
+    assert_eq!(
+        diagnostic_phase("int main() { std::cout << 1; return 0; }"),
+        Phase::Semantic
+    );
+}
+
+#[test]
+fn shift_on_non_stream_rejected() {
+    assert_eq!(
+        diagnostic_phase("#include <iostream>\nint main() { return 1 << 2; }"),
+        Phase::Semantic
+    );
+}
+
+#[test]
+fn output_is_deterministic() {
+    let src = "#include <iostream>\nint main() { int i = 0; while (i < 3) { std::cout << i; i = i + 1; } return 0; }";
+    assert_eq!(output(src), "012");
 }
 
 #[test]

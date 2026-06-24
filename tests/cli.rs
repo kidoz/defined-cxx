@@ -65,7 +65,8 @@ fn help_lists_options_and_exits_zero() {
 fn successful_run_prints_return_value() {
     let out = run(&[example("sum.cpp").to_str().unwrap()]);
     assert_eq!(code(&out), 0);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("program returned 28"));
+    // The return value is a tool diagnostic on stderr; stdout is program output.
+    assert!(String::from_utf8_lossy(&out.stderr).contains("program returned 28"));
 }
 
 #[test]
@@ -88,9 +89,8 @@ fn emit_bytecode_is_deterministic_and_checked() {
     let b = run(&["--emit-bytecode", path.to_str().unwrap()]);
     assert_eq!(code(&a), 0);
     assert_eq!(a.stdout, b.stdout, "bytecode dump must be deterministic");
-    let stdout = String::from_utf8_lossy(&a.stdout);
-    assert!(stdout.contains("add.checked"));
-    assert!(stdout.contains("program returned 28"));
+    assert!(String::from_utf8_lossy(&a.stdout).contains("add.checked"));
+    assert!(String::from_utf8_lossy(&a.stderr).contains("program returned 28"));
 }
 
 #[test]

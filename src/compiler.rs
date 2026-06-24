@@ -19,12 +19,19 @@ use std::collections::HashMap;
 
 /// Compiles source text to a [`BytecodeProgram`] or the first [`Diagnostic`].
 ///
-/// Runs the lexer, parser, and semantic/lowering pass. The returned program is
-/// not yet verified; callers that execute it must run [`crate::verifier`] first.
+/// Runs the lexer, parser, and semantic/lowering pass without any headers
+/// available (so `std::cout` is not in scope). The returned program is not yet
+/// verified; callers that execute it must run [`crate::verifier`] first.
 pub fn compile(source: &str) -> Result<BytecodeProgram, Diagnostic> {
+    compile_with(source, false)
+}
+
+/// Like [`compile`], but `iostream` enables the `<iostream>` intrinsics
+/// (`std::cout`, `std::endl`, `operator<<`) when `<iostream>` was included.
+pub fn compile_with(source: &str, iostream: bool) -> Result<BytecodeProgram, Diagnostic> {
     let tokens = crate::lexer::tokenize(source)?;
     let program = parse(source, &tokens)?;
-    lower_program(&program)
+    lower_program(&program, iostream)
 }
 
 /// A function's resolved signature, shared across the lowering of all bodies.
@@ -39,7 +46,7 @@ struct FnSig {
 
 /// Lowers a whole translation unit: collects signatures, validates `main`, then
 /// lowers each defined function body in source order.
-fn lower_program(program: &Program) -> Result<BytecodeProgram, Diagnostic> {
+fn lower_program(program: &Program, iostream: bool) -> Result<BytecodeProgram, Diagnostic> {
     let mut sigs: HashMap<String, FnSig> = HashMap::new();
     let mut defs: Vec<&Function> = Vec::new();
 
@@ -105,12 +112,15 @@ fn lower_program(program: &Program) -> Result<BytecodeProgram, Diagnostic> {
     }
 
     let mut functions = Vec::with_capacity(defs.len());
+    let mut strings: Vec<Vec<u8>> = Vec::new();
     for func in &defs {
-        functions.push(FnCompiler::new(&sigs, func.ret).lower_function(func)?);
+        let bc = FnCompiler::new(&sigs, func.ret, &mut strings, iostream).lower_function(func)?;
+        functions.push(bc);
     }
     Ok(BytecodeProgram {
         functions,
         main: main_index,
+        strings,
     })
 }
 
@@ -124,10 +134,19 @@ struct FnCompiler<'a> {
     local_types: Vec<Type>,
     scopes: Vec<HashMap<String, LocalId>>,
     code: Vec<Instr>,
+    /// The shared program-wide string-literal pool.
+    strings: &'a mut Vec<Vec<u8>>,
+    /// Whether the `<iostream>` intrinsics are in scope.
+    iostream: bool,
 }
 
 impl<'a> FnCompiler<'a> {
-    fn new(sigs: &'a HashMap<String, FnSig>, ret: Type) -> Self {
+    fn new(
+        sigs: &'a HashMap<String, FnSig>,
+        ret: Type,
+        strings: &'a mut Vec<Vec<u8>>,
+        iostream: bool,
+    ) -> Self {
         Self {
             sigs,
             ret,
@@ -135,7 +154,19 @@ impl<'a> FnCompiler<'a> {
             local_types: Vec::new(),
             scopes: Vec::new(),
             code: Vec::new(),
+            strings,
+            iostream,
         }
+    }
+
+    /// Interns a string literal into the shared pool, returning its index.
+    fn intern_string(&mut self, bytes: &[u8]) -> usize {
+        if let Some(i) = self.strings.iter().position(|s| s == bytes) {
+            return i;
+        }
+        let i = self.strings.len();
+        self.strings.push(bytes.to_vec());
+        i
     }
 
     fn lower_function(mut self, func: &Function) -> Result<BcFunction, Diagnostic> {
@@ -292,9 +323,9 @@ impl<'a> FnCompiler<'a> {
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(e) => {
                 let ty = self.lower_expr(e)?;
-                // `int`/`char` expressions leave a value on the stack; a `void`
-                // call leaves nothing. Discard only an actual value.
-                if matches!(ty, Type::Int | Type::Char) {
+                // `int`/`char`/`ostream` expressions leave one value on the
+                // stack; a `void` call leaves nothing. Discard only a value.
+                if matches!(ty, Type::Int | Type::Char | Type::Ostream) {
                     self.emit(Op::Pop, e.span);
                 }
                 Ok(())
@@ -538,12 +569,44 @@ impl<'a> FnCompiler<'a> {
                 self.lower_unary(*op, operand, expr.span)?;
                 Ok(Type::Int)
             }
-            ExprKind::Binary { op, lhs, rhs } => {
-                self.lower_binary(*op, lhs, rhs, expr.span)?;
-                Ok(Type::Int)
-            }
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expr.span),
             ExprKind::Call { name, args } => self.lower_call(name, args, expr.span),
+            ExprKind::Qualified { namespace, name } => {
+                self.lower_qualified(namespace, name, expr.span)
+            }
         }
+    }
+
+    /// Lowers a qualified name. Only `std::cout` yields a value (the output
+    /// stream); `std::endl` is handled directly by `<<`.
+    fn lower_qualified(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        if namespace == "std" && name == "cout" {
+            if !self.iostream {
+                return Err(Diagnostic::semantic(
+                    "`std::cout` requires `#include <iostream>`",
+                    span,
+                ));
+            }
+            // The stream is modeled as a placeholder value carried on the stack
+            // so `<<` chains can thread it.
+            self.emit(Op::ConstI32(0), span);
+            return Ok(Type::Ostream);
+        }
+        if namespace == "std" && name == "endl" {
+            return Err(Diagnostic::semantic(
+                "`std::endl` is only valid as a `std::cout <<` operand",
+                span,
+            ));
+        }
+        Err(Diagnostic::semantic(
+            format!("unknown qualified name `{namespace}::{name}`"),
+            span,
+        ))
     }
 
     /// Lowers a function call, returning the callee's return type.
@@ -625,10 +688,17 @@ impl<'a> FnCompiler<'a> {
         lhs: &Expr,
         rhs: &Expr,
         span: Span,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Type, Diagnostic> {
         match op {
-            BinOp::And => self.lower_and(lhs, rhs, span),
-            BinOp::Or => self.lower_or(lhs, rhs, span),
+            BinOp::And => {
+                self.lower_and(lhs, rhs, span)?;
+                Ok(Type::Int)
+            }
+            BinOp::Or => {
+                self.lower_or(lhs, rhs, span)?;
+                Ok(Type::Int)
+            }
+            BinOp::Shl => self.lower_output(lhs, rhs),
             BinOp::Mul
             | BinOp::Div
             | BinOp::Rem
@@ -655,14 +725,52 @@ impl<'a> FnCompiler<'a> {
                     BinOp::Gt => Op::Gt,
                     BinOp::Ge => Op::Ge,
                     BinOp::Eq => Op::Eq,
-                    // `And`/`Or` are short-circuited in their own arms above;
-                    // map them defensively without panicking.
+                    // `And`/`Or`/`Shl` are handled in their own arms above; map
+                    // the rest defensively without panicking.
                     _ => Op::Ne,
                 };
                 self.emit(machine_op, span);
-                Ok(())
+                Ok(Type::Int)
             }
         }
+    }
+
+    /// Lowers `stream << value` for `std::cout`. The left operand must be the
+    /// output stream (`std::cout` or a previous `<<`); the right operand is
+    /// printed by type, and the stream is left on the stack for chaining.
+    fn lower_output(&mut self, lhs: &Expr, rhs: &Expr) -> Result<Type, Diagnostic> {
+        let lhs_ty = self.lower_expr(lhs)?;
+        if lhs_ty != Type::Ostream {
+            return Err(Diagnostic::semantic(
+                "`<<` is only supported for `std::cout` output",
+                lhs.span,
+            ));
+        }
+        // `std::endl` and string literals are printed directly (no stack value).
+        match &rhs.kind {
+            ExprKind::Qualified { namespace, name } if namespace == "std" && name == "endl" => {
+                self.emit(Op::ConstI32(i32::from(b'\n')), rhs.span);
+                self.emit(Op::PrintChar, rhs.span);
+            }
+            ExprKind::Str(bytes) => {
+                let idx = self.intern_string(bytes);
+                self.emit(Op::PrintStr(idx), rhs.span);
+            }
+            _ => {
+                let ty = self.lower_expr(rhs)?;
+                match ty {
+                    Type::Int => self.emit(Op::PrintInt, rhs.span),
+                    Type::Char => self.emit(Op::PrintChar, rhs.span),
+                    _ => {
+                        return Err(Diagnostic::semantic(
+                            "this value cannot be written with `<<`",
+                            rhs.span,
+                        ));
+                    }
+                };
+            }
+        }
+        Ok(Type::Ostream)
     }
 
     /// Lowers `lhs && rhs` with short-circuit control flow, result in `{0, 1}`.
@@ -710,6 +818,10 @@ impl<'a> FnCompiler<'a> {
             )),
             Type::ConstCharPtr => Err(Diagnostic::semantic(
                 "expected an integer value, but this is a string (`const char*`)",
+                span,
+            )),
+            Type::Ostream => Err(Diagnostic::semantic(
+                "expected an integer value, but this is an output stream",
                 span,
             )),
         }

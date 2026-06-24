@@ -224,10 +224,11 @@ impl<'a> Lexer<'a> {
             b'%' => single(self, TokenKind::Percent),
             b'=' => self.one_or_two(b'=', TokenKind::EqEq, TokenKind::Assign),
             b'!' => self.one_or_two(b'=', TokenKind::Ne, TokenKind::Bang),
-            b'<' => self.one_or_two(b'=', TokenKind::Le, TokenKind::Lt),
+            b'<' => self.lex_lt(),
             b'>' => self.one_or_two(b'=', TokenKind::Ge, TokenKind::Gt),
             b'&' => self.pair_only(b'&', TokenKind::AmpAmp, start)?,
             b'|' => self.pair_only(b'|', TokenKind::PipePipe, start)?,
+            b':' => self.pair_only(b':', TokenKind::ColonColon, start)?,
             _ => {
                 self.pos += 1;
                 return Err(Diagnostic::lexical(
@@ -239,8 +240,24 @@ impl<'a> Lexer<'a> {
         Ok(kind)
     }
 
+    /// Lexes `<`, `<=`, or `<<` starting at the current `<`.
+    fn lex_lt(&mut self) -> TokenKind {
+        self.pos += 1;
+        match self.peek() {
+            Some(b'=') => {
+                self.pos += 1;
+                TokenKind::Le
+            }
+            Some(b'<') => {
+                self.pos += 1;
+                TokenKind::Shl
+            }
+            _ => TokenKind::Lt,
+        }
+    }
+
     /// Lexes a two-character operator where the second char is required
-    /// (`&&`, `||`). A lone `&` or `|` is unsupported in the MVP.
+    /// (`&&`, `||`, `::`). A lone `&`, `|`, or `:` is unsupported in the MVP.
     fn pair_only(
         &mut self,
         second: u8,
