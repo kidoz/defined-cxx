@@ -7,8 +7,11 @@
 //! normalize to `0`/`1`. The documented integer-literal boundary is enforced
 //! here: `2147483648` is accepted only as the operand of unary `-`.
 
-use crate::ast::{BinOp, Expr, ExprKind, LValue, Program, Stmt, StmtKind, UnOp};
-use crate::bytecode::{BytecodeProgram, Instr, LocalId, LocalKind, LocalMeta, MAX_ARRAY_LEN, Op};
+use crate::ast::{BinOp, Expr, ExprKind, Function, LValue, Program, Stmt, StmtKind, Type, UnOp};
+use crate::bytecode::{
+    BytecodeProgram, Function as BcFunction, Instr, LocalId, LocalKind, LocalMeta, MAX_ARRAY_LEN,
+    Op,
+};
 use crate::diagnostic::Diagnostic;
 use crate::parser::parse;
 use crate::span::Span;
@@ -21,35 +24,155 @@ use std::collections::HashMap;
 pub fn compile(source: &str) -> Result<BytecodeProgram, Diagnostic> {
     let tokens = crate::lexer::tokenize(source)?;
     let program = parse(source, &tokens)?;
-    Compiler::new().lower_program(&program)
+    lower_program(&program)
 }
 
-struct Compiler {
+/// A function's resolved signature, shared across the lowering of all bodies.
+struct FnSig {
+    ret: Type,
+    params: Vec<Type>,
+    /// Index into the emitted [`BytecodeProgram::functions`], or `None` for a
+    /// prototype that has no definition.
+    code_index: Option<usize>,
+    name_span: Span,
+}
+
+/// Lowers a whole translation unit: collects signatures, validates `main`, then
+/// lowers each defined function body in source order.
+fn lower_program(program: &Program) -> Result<BytecodeProgram, Diagnostic> {
+    let mut sigs: HashMap<String, FnSig> = HashMap::new();
+    let mut defs: Vec<&Function> = Vec::new();
+
+    for func in &program.functions {
+        let params: Vec<Type> = func.params.iter().map(|p| p.ty).collect();
+        let is_def = func.body.is_some();
+        match sigs.get_mut(&func.name) {
+            Some(existing) => {
+                if is_def {
+                    if existing.code_index.is_some() {
+                        return Err(Diagnostic::semantic(
+                            format!("function `{}` is already defined", func.name),
+                            func.name_span,
+                        ));
+                    }
+                    existing.code_index = Some(defs.len());
+                    existing.ret = func.ret;
+                    existing.params = params;
+                    defs.push(func);
+                }
+            }
+            None => {
+                let code_index = if is_def {
+                    let ci = defs.len();
+                    defs.push(func);
+                    Some(ci)
+                } else {
+                    None
+                };
+                sigs.insert(
+                    func.name.clone(),
+                    FnSig {
+                        ret: func.ret,
+                        params,
+                        code_index,
+                        name_span: func.name_span,
+                    },
+                );
+            }
+        }
+    }
+
+    let main = sigs
+        .get("main")
+        .ok_or_else(|| Diagnostic::semantic("no `int main()` function is defined", program.span))?;
+    let Some(main_index) = main.code_index else {
+        return Err(Diagnostic::semantic(
+            "`main` is declared but never defined",
+            main.name_span,
+        ));
+    };
+    if main.ret != Type::Int {
+        return Err(Diagnostic::semantic(
+            "`main` must return `int`",
+            main.name_span,
+        ));
+    }
+    if !main.params.is_empty() {
+        return Err(Diagnostic::semantic(
+            "`main` must take no parameters",
+            main.name_span,
+        ));
+    }
+
+    let mut functions = Vec::with_capacity(defs.len());
+    for func in &defs {
+        functions.push(FnCompiler::new(&sigs, func.ret).lower_function(func)?);
+    }
+    Ok(BytecodeProgram {
+        functions,
+        main: main_index,
+    })
+}
+
+/// Lowers a single function body to checked bytecode.
+struct FnCompiler<'a> {
+    sigs: &'a HashMap<String, FnSig>,
+    ret: Type,
     locals: Vec<LocalMeta>,
     scopes: Vec<HashMap<String, LocalId>>,
     code: Vec<Instr>,
 }
 
-impl Compiler {
-    fn new() -> Self {
+impl<'a> FnCompiler<'a> {
+    fn new(sigs: &'a HashMap<String, FnSig>, ret: Type) -> Self {
         Self {
+            sigs,
+            ret,
             locals: Vec::new(),
             scopes: Vec::new(),
             code: Vec::new(),
         }
     }
 
-    fn lower_program(mut self, program: &Program) -> Result<BytecodeProgram, Diagnostic> {
+    fn lower_function(mut self, func: &Function) -> Result<BcFunction, Diagnostic> {
         self.enter_scope();
-        for stmt in &program.body {
+        // Parameters are the first locals; they are initialized by the caller,
+        // so they receive no `reset_local`.
+        for param in &func.params {
+            self.declare(&param.name, LocalKind::Scalar, param.name_span)?;
+        }
+        let arity = func.params.len();
+
+        let body = func.body.as_deref().unwrap_or(&[]);
+        for stmt in body {
             self.lower_stmt(stmt)?;
         }
         self.exit_scope();
-        // Implicit `return 0` for falling off the end of `main`. This also
-        // guarantees the instruction stream ends with a return.
-        self.emit(Op::ConstI32(0), program.span);
-        self.emit(Op::Return, program.span);
-        Ok(BytecodeProgram {
+
+        let returns_value = self.ret == Type::Int;
+        if returns_value {
+            // Non-`main` `int` functions must return on every path; `main` is
+            // exempt and returns 0 on fallthrough. The trailing `return 0` is a
+            // structural terminator (unreachable when the check above passes).
+            if func.name != "main" && !always_returns(body) {
+                return Err(Diagnostic::semantic(
+                    format!(
+                        "control may reach the end of non-void function `{}` without returning a value",
+                        func.name
+                    ),
+                    func.name_span,
+                ));
+            }
+            self.emit(Op::ConstI32(0), func.span);
+            self.emit(Op::Return, func.span);
+        } else {
+            self.emit(Op::ReturnVoid, func.span);
+        }
+
+        Ok(BcFunction {
+            name: func.name.clone(),
+            arity,
+            returns_value,
             locals: self.locals,
             code: self.code,
         })
@@ -153,15 +276,14 @@ impl Compiler {
             } => self.lower_decl_array(name, *name_span, *len, *len_span, init.as_deref()),
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(e) => {
-                self.lower_expr(e)?;
-                self.emit(Op::Pop, e.span);
+                let ty = self.lower_expr(e)?;
+                // A `void` call leaves nothing on the stack; only discard a value.
+                if ty == Type::Int {
+                    self.emit(Op::Pop, e.span);
+                }
                 Ok(())
             }
-            StmtKind::Return(e) => {
-                self.lower_expr(e)?;
-                self.emit(Op::Return, e.span);
-                Ok(())
-            }
+            StmtKind::Return(value) => self.lower_return(value.as_ref(), stmt.span),
             StmtKind::If {
                 cond,
                 then_branch,
@@ -182,7 +304,8 @@ impl Compiler {
         // Each time control reaches the declaration, restart the lifetime.
         self.emit(Op::ResetLocal(id), name_span);
         if let Some(expr) = init {
-            self.lower_expr(expr)?;
+            let ty = self.lower_expr(expr)?;
+            self.expect_int(ty, expr.span)?;
             self.emit(Op::StoreScalar(id), name_span);
             // Discard the stored value pushed back by `store_scalar`.
             self.emit(Op::Pop, name_span);
@@ -229,7 +352,8 @@ impl Compiler {
             // zero-initialized. After this, every element is initialized.
             for (i, elem) in elems.iter().enumerate() {
                 self.emit(Op::ConstI32(i as i32), elem.span);
-                self.lower_expr(elem)?;
+                let ty = self.lower_expr(elem)?;
+                self.expect_int(ty, elem.span)?;
                 self.emit(Op::StoreArray(id), elem.span);
                 self.emit(Op::Pop, elem.span);
             }
@@ -253,7 +377,8 @@ impl Compiler {
                         *span,
                     ));
                 }
-                self.lower_expr(value)?;
+                let ty = self.lower_expr(value)?;
+                self.expect_int(ty, value.span)?;
                 self.emit(Op::StoreScalar(id), *span);
                 self.emit(Op::Pop, *span);
                 Ok(())
@@ -270,13 +395,43 @@ impl Compiler {
                         *name_span,
                     ));
                 }
-                self.lower_expr(index)?;
-                self.lower_expr(value)?;
+                let idx_ty = self.lower_expr(index)?;
+                self.expect_int(idx_ty, index.span)?;
+                let val_ty = self.lower_expr(value)?;
+                self.expect_int(val_ty, value.span)?;
                 self.emit(Op::StoreArray(id), *name_span);
                 self.emit(Op::Pop, *name_span);
                 Ok(())
             }
         }
+    }
+
+    /// Lowers `return;` or `return expr;`, checking it against the function's
+    /// declared return type.
+    fn lower_return(&mut self, value: Option<&Expr>, span: Span) -> Result<(), Diagnostic> {
+        match (self.ret, value) {
+            (Type::Int, Some(e)) => {
+                let ty = self.lower_expr(e)?;
+                self.expect_int(ty, e.span)?;
+                self.emit(Op::Return, e.span);
+            }
+            (Type::Int, None) => {
+                return Err(Diagnostic::semantic(
+                    "a non-void function must return a value",
+                    span,
+                ));
+            }
+            (Type::Void, None) => {
+                self.emit(Op::ReturnVoid, span);
+            }
+            (Type::Void, Some(e)) => {
+                return Err(Diagnostic::semantic(
+                    "a `void` function cannot return a value",
+                    e.span,
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn lower_if(
@@ -285,7 +440,8 @@ impl Compiler {
         then_branch: &Stmt,
         else_branch: Option<&Stmt>,
     ) -> Result<(), Diagnostic> {
-        self.lower_expr(cond)?;
+        let ty = self.lower_expr(cond)?;
+        self.expect_int(ty, cond.span)?;
         let jf = self.emit(Op::JumpIfFalse(usize::MAX), cond.span);
         self.lower_stmt(then_branch)?;
         if let Some(els) = else_branch {
@@ -304,7 +460,8 @@ impl Compiler {
 
     fn lower_while(&mut self, cond: &Expr, body: &Stmt) -> Result<(), Diagnostic> {
         let top = self.here();
-        self.lower_expr(cond)?;
+        let ty = self.lower_expr(cond)?;
+        self.expect_int(ty, cond.span)?;
         let jf = self.emit(Op::JumpIfFalse(usize::MAX), cond.span);
         self.lower_stmt(body)?;
         self.emit(Op::Jump(top), cond.span);
@@ -315,16 +472,16 @@ impl Compiler {
 
     // --- expressions ---
 
-    fn lower_expr(&mut self, expr: &Expr) -> Result<(), Diagnostic> {
+    fn lower_expr(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         match &expr.kind {
             ExprKind::Int(v) => {
                 let value = const_i32(*v, expr.span)?;
                 self.emit(Op::ConstI32(value), expr.span);
-                Ok(())
+                Ok(Type::Int)
             }
             ExprKind::Bool(b) => {
                 self.emit(Op::ConstI32(i32::from(*b)), expr.span);
-                Ok(())
+                Ok(Type::Int)
             }
             ExprKind::Var(name) => {
                 let (id, kind) = self.resolve(name, expr.span)?;
@@ -335,7 +492,7 @@ impl Compiler {
                     ));
                 }
                 self.emit(Op::LoadScalar(id), expr.span);
-                Ok(())
+                Ok(Type::Int)
             }
             ExprKind::Index { name, index } => {
                 let (id, kind) = self.resolve(name, expr.span)?;
@@ -345,20 +502,71 @@ impl Compiler {
                         expr.span,
                     ));
                 }
-                self.lower_expr(index)?;
+                let idx_ty = self.lower_expr(index)?;
+                self.expect_int(idx_ty, index.span)?;
                 self.emit(Op::LoadArray(id), expr.span);
-                Ok(())
+                Ok(Type::Int)
             }
-            ExprKind::Unary { op, operand } => self.lower_unary(*op, operand, expr.span),
-            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expr.span),
+            ExprKind::Unary { op, operand } => {
+                self.lower_unary(*op, operand, expr.span)?;
+                Ok(Type::Int)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                self.lower_binary(*op, lhs, rhs, expr.span)?;
+                Ok(Type::Int)
+            }
+            ExprKind::Call { name, args } => self.lower_call(name, args, expr.span),
         }
+    }
+
+    /// Lowers a function call, returning the callee's return type.
+    fn lower_call(&mut self, name: &str, args: &[Expr], span: Span) -> Result<Type, Diagnostic> {
+        // Copy the needed signature data out so the shared borrow ends before we
+        // lower argument expressions (which borrow `self` mutably).
+        let (ret, nparams, code_index) = {
+            let Some(sig) = self.sigs.get(name) else {
+                return Err(Diagnostic::semantic(
+                    format!("call to undeclared function `{name}`"),
+                    span,
+                ));
+            };
+            (sig.ret, sig.params.len(), sig.code_index)
+        };
+        if args.len() != nparams {
+            return Err(Diagnostic::semantic(
+                format!(
+                    "function `{name}` expects {nparams} argument(s), but {} were given",
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let Some(code_index) = code_index else {
+            return Err(Diagnostic::semantic(
+                format!("function `{name}` is declared but never defined"),
+                span,
+            ));
+        };
+        for arg in args {
+            let ty = self.lower_expr(arg)?;
+            self.expect_int(ty, arg.span)?;
+        }
+        self.emit(
+            Op::Call {
+                func: code_index,
+                argc: args.len(),
+            },
+            span,
+        );
+        Ok(ret)
     }
 
     fn lower_unary(&mut self, op: UnOp, operand: &Expr, span: Span) -> Result<(), Diagnostic> {
         match op {
             UnOp::Pos => {
                 // Identity; operand is already a valid `i32`.
-                self.lower_expr(operand)
+                let ty = self.lower_expr(operand)?;
+                self.expect_int(ty, operand.span)
             }
             UnOp::Neg => {
                 // Documented boundary: `-2147483648` is the only way to spell INT_MIN.
@@ -368,13 +576,15 @@ impl Compiler {
                     self.emit(Op::ConstI32(i32::MIN), span);
                     return Ok(());
                 }
-                self.lower_expr(operand)?;
+                let ty = self.lower_expr(operand)?;
+                self.expect_int(ty, operand.span)?;
                 self.emit(Op::Neg, span);
                 Ok(())
             }
             UnOp::Not => {
                 // `!x` == `(x == 0)`, normalized to 0/1.
-                self.lower_expr(operand)?;
+                let ty = self.lower_expr(operand)?;
+                self.expect_int(ty, operand.span)?;
                 self.emit(Op::ConstI32(0), span);
                 self.emit(Op::Eq, span);
                 Ok(())
@@ -403,8 +613,10 @@ impl Compiler {
             | BinOp::Ge
             | BinOp::Eq
             | BinOp::Ne => {
-                self.lower_expr(lhs)?;
-                self.lower_expr(rhs)?;
+                let lt = self.lower_expr(lhs)?;
+                self.expect_int(lt, lhs.span)?;
+                let rt = self.lower_expr(rhs)?;
+                self.expect_int(rt, rhs.span)?;
                 let machine_op = match op {
                     BinOp::Mul => Op::Mul,
                     BinOp::Div => Op::Div,
@@ -428,9 +640,11 @@ impl Compiler {
 
     /// Lowers `lhs && rhs` with short-circuit control flow, result in `{0, 1}`.
     fn lower_and(&mut self, lhs: &Expr, rhs: &Expr, span: Span) -> Result<(), Diagnostic> {
-        self.lower_expr(lhs)?;
+        let lt = self.lower_expr(lhs)?;
+        self.expect_int(lt, lhs.span)?;
         let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
-        self.lower_expr(rhs)?;
+        let rt = self.lower_expr(rhs)?;
+        self.expect_int(rt, rhs.span)?;
         self.emit(Op::ToBool, span);
         let jend = self.emit(Op::Jump(usize::MAX), span);
         let false_label = self.here();
@@ -443,9 +657,11 @@ impl Compiler {
 
     /// Lowers `lhs || rhs` with short-circuit control flow, result in `{0, 1}`.
     fn lower_or(&mut self, lhs: &Expr, rhs: &Expr, span: Span) -> Result<(), Diagnostic> {
-        self.lower_expr(lhs)?;
+        let lt = self.lower_expr(lhs)?;
+        self.expect_int(lt, lhs.span)?;
         let jt = self.emit(Op::JumpIfTrue(usize::MAX), span);
-        self.lower_expr(rhs)?;
+        let rt = self.lower_expr(rhs)?;
+        self.expect_int(rt, rhs.span)?;
         self.emit(Op::ToBool, span);
         let jend = self.emit(Op::Jump(usize::MAX), span);
         let true_label = self.here();
@@ -454,6 +670,41 @@ impl Compiler {
         let end = self.here();
         self.patch_jump(jend, end);
         Ok(())
+    }
+
+    /// Requires `ty` to be `int`; rejects a `void` value used where one is
+    /// needed.
+    fn expect_int(&self, ty: Type, span: Span) -> Result<(), Diagnostic> {
+        if ty == Type::Int {
+            Ok(())
+        } else {
+            Err(Diagnostic::semantic(
+                "expected an `int` value, but this expression has type `void`",
+                span,
+            ))
+        }
+    }
+}
+
+/// Whether every execution path through `stmts` reaches a `return`.
+///
+/// Conservative: a `while` and an `if` without `else` are not considered to
+/// guarantee a return. Used to require an explicit return from non-void,
+/// non-`main` functions.
+fn always_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_always_returns)
+}
+
+fn stmt_always_returns(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::Block(stmts) => always_returns(stmts),
+        StmtKind::If {
+            then_branch,
+            else_branch: Some(els),
+            ..
+        } => stmt_always_returns(then_branch) && stmt_always_returns(els),
+        _ => false,
     }
 }
 

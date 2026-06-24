@@ -45,7 +45,7 @@ pub fn compile_preprocessed(pp: &Preprocessed) -> Result<BytecodeProgram, Diagno
 /// This preprocesses (`#include` expansion), then runs the lexer, parser, and
 /// semantic/lowering pass. The returned program has not yet been verified;
 /// prefer [`run_source`] for execution, which verifies before running. The
-/// input is labeled `<input>`; use [`preprocess`] + [`compile_preprocessed`]
+/// input is labeled `<input>`; use [`preprocess()`] + [`compile_preprocessed`]
 /// when you need origin-accurate diagnostic rendering.
 pub fn compile_source(source: &str) -> Result<BytecodeProgram, Diagnostic> {
     let pp = preprocess::preprocess("<input>", source)?;

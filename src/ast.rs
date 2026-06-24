@@ -8,12 +8,52 @@
 
 use crate::span::Span;
 
-/// A parsed translation unit: the body of `int main() { ... }`.
+/// A source-level type that can appear in a function signature.
+///
+/// The subset grows over later stages; for now functions return and take
+/// `int` or `void`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    /// Signed 32-bit `int`.
+    Int,
+    /// `void` (no value); valid as a return type only.
+    Void,
+}
+
+/// A function parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Param {
+    /// The parameter's declared type.
+    pub ty: Type,
+    /// The parameter's name.
+    pub name: String,
+    /// The span of the parameter name.
+    pub name_span: Span,
+}
+
+/// A function definition or prototype.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Function {
+    /// The return type.
+    pub ret: Type,
+    /// The function name.
+    pub name: String,
+    /// The span of the function name.
+    pub name_span: Span,
+    /// The parameters, in order.
+    pub params: Vec<Param>,
+    /// The body statements for a definition, or `None` for a prototype (`;`).
+    pub body: Option<Vec<Stmt>>,
+    /// The span of the whole function.
+    pub span: Span,
+}
+
+/// A parsed translation unit: a sequence of function definitions/prototypes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
-    /// The statements inside `main`'s outermost block.
-    pub body: Vec<Stmt>,
-    /// The span of the whole `main` body block.
+    /// The functions in source order.
+    pub functions: Vec<Function>,
+    /// The span of the whole translation unit.
     pub span: Span,
 }
 
@@ -108,6 +148,13 @@ pub enum ExprKind {
         /// The right operand.
         rhs: Box<Expr>,
     },
+    /// A function call `name(args...)`.
+    Call {
+        /// The called function's name.
+        name: String,
+        /// The argument expressions, in order.
+        args: Vec<Expr>,
+    },
 }
 
 /// The target of an assignment statement.
@@ -184,8 +231,8 @@ pub enum StmtKind {
     },
     /// A bare expression statement `expr;`.
     Expr(Expr),
-    /// `return expr;`.
-    Return(Expr),
+    /// `return expr;` or `return;` (the latter for `void` functions).
+    Return(Option<Expr>),
     /// `if (cond) then (else els)?`.
     If {
         /// The condition.

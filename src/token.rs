@@ -36,6 +36,8 @@ pub enum TokenKind {
     // Keywords.
     /// `int`
     KwInt,
+    /// `void`
+    KwVoid,
     /// `return`
     KwReturn,
     /// `if`
@@ -109,6 +111,7 @@ impl TokenKind {
     pub fn keyword(text: &str) -> Option<TokenKind> {
         Some(match text {
             "int" => TokenKind::KwInt,
+            "void" => TokenKind::KwVoid,
             "return" => TokenKind::KwReturn,
             "if" => TokenKind::KwIf,
             "else" => TokenKind::KwElse,
@@ -126,6 +129,7 @@ impl TokenKind {
             TokenKind::Int(_) => "integer literal",
             TokenKind::Ident => "identifier",
             TokenKind::KwInt => "`int`",
+            TokenKind::KwVoid => "`void`",
             TokenKind::KwReturn => "`return`",
             TokenKind::KwIf => "`if`",
             TokenKind::KwElse => "`else`",

@@ -1,5 +1,5 @@
 //! Preprocessor: expands `#include` directives into a single combined source
-//! and records a [`SourceMap`] so later diagnostics and traps can be rendered
+//! and records a source map so later diagnostics and traps can be rendered
 //! against the correct origin (the user file or a bundled header) with correct
 //! line/column.
 //!
@@ -242,9 +242,9 @@ fn parse_directive(
     let rest = trimmed[1..].trim_start();
 
     // `include` must be a whole word (followed by space, `<`, `"`, or nothing).
-    let after_include = rest.strip_prefix("include").filter(|a| {
-        a.is_empty() || a.starts_with([' ', '\t', '<', '"'])
-    });
+    let after_include = rest
+        .strip_prefix("include")
+        .filter(|a| a.is_empty() || a.starts_with([' ', '\t', '<', '"']));
 
     if let Some(after) = after_include {
         match parse_include_target(after.trim()) {

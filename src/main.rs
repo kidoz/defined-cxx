@@ -115,7 +115,10 @@ struct Options {
 
 impl Options {
     fn vm_config(&self) -> VmConfig {
-        VmConfig { fuel: self.fuel }
+        VmConfig {
+            fuel: self.fuel,
+            ..VmConfig::default()
+        }
     }
 }
 

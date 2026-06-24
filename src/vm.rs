@@ -29,6 +29,8 @@ pub enum TrapKind {
     OutOfBounds,
     /// The instruction-fuel limit was reached.
     FuelExhausted,
+    /// The maximum call-stack depth was reached.
+    CallDepthExceeded,
 }
 
 impl TrapKind {
@@ -42,13 +44,14 @@ impl TrapKind {
             TrapKind::UninitializedRead => "read of uninitialized value",
             TrapKind::OutOfBounds => "array index out of bounds",
             TrapKind::FuelExhausted => "execution-fuel limit exhausted",
+            TrapKind::CallDepthExceeded => "maximum call depth exceeded",
         }
     }
 
     /// Whether this trap is a resource limit rather than source-level UB.
     #[must_use]
     pub fn is_resource_limit(self) -> bool {
-        matches!(self, TrapKind::FuelExhausted)
+        matches!(self, TrapKind::FuelExhausted | TrapKind::CallDepthExceeded)
     }
 }
 
@@ -95,11 +98,17 @@ pub struct VmConfig {
     /// The positive instruction-fuel budget. One unit is consumed per
     /// dispatched instruction.
     pub fuel: u64,
+    /// The maximum number of simultaneously active call frames. Exceeding it is
+    /// a [`TrapKind::CallDepthExceeded`] resource limit, not source UB.
+    pub max_call_depth: usize,
 }
 
 impl Default for VmConfig {
     fn default() -> Self {
-        Self { fuel: 10_000_000 }
+        Self {
+            fuel: 10_000_000,
+            max_call_depth: 1024,
+        }
     }
 }
 
@@ -129,32 +138,58 @@ pub fn run(program: &BytecodeProgram, config: VmConfig) -> Result<Execution, VmE
     Vm::new(program, config).run()
 }
 
-struct Vm<'a> {
+/// A suspended caller frame, restored when the callee returns.
+struct SavedFrame<'a> {
     code: &'a [crate::bytecode::Instr],
     pc: usize,
     stack: Vec<i32>,
     locals: Vec<LocalValue>,
+}
+
+struct Vm<'a> {
+    program: &'a BytecodeProgram,
+    // The fields below describe the currently executing (top) frame.
+    code: &'a [crate::bytecode::Instr],
+    pc: usize,
+    stack: Vec<i32>,
+    locals: Vec<LocalValue>,
+    /// Suspended caller frames (the call stack below the current frame).
+    saved: Vec<SavedFrame<'a>>,
     remaining_fuel: u64,
     executed: u64,
+    max_call_depth: usize,
+}
+
+/// Builds fresh, uninitialized local storage from a function's metadata.
+fn build_locals(func: &crate::bytecode::Function) -> Vec<LocalValue> {
+    func.locals
+        .iter()
+        .map(|m| match m.kind {
+            LocalKind::Scalar => LocalValue::Scalar(None),
+            LocalKind::Array { len } => LocalValue::Array(vec![None; len]),
+        })
+        .collect()
 }
 
 impl<'a> Vm<'a> {
     fn new(program: &'a BytecodeProgram, config: VmConfig) -> Self {
-        let locals = program
-            .locals
-            .iter()
-            .map(|m| match m.kind {
-                LocalKind::Scalar => LocalValue::Scalar(None),
-                LocalKind::Array { len } => LocalValue::Array(vec![None; len]),
-            })
-            .collect();
+        // Execution starts in `main`. Verification guarantees the index is valid;
+        // fall back defensively to an empty frame otherwise.
+        let main = program.functions.get(program.main);
+        let (code, locals): (&[crate::bytecode::Instr], Vec<LocalValue>) = match main {
+            Some(f) => (&f.code, build_locals(f)),
+            None => (&[], Vec::new()),
+        };
         Self {
-            code: &program.code,
+            program,
+            code,
             pc: 0,
             stack: Vec::new(),
             locals,
+            saved: Vec::new(),
             remaining_fuel: config.fuel,
             executed: 0,
+            max_call_depth: config.max_call_depth,
         }
     }
 
@@ -315,13 +350,79 @@ impl<'a> Vm<'a> {
                     let c = self.pop(span)?;
                     self.pc = if c != 0 { t } else { self.pc + 1 };
                 }
+                Op::Call { func, argc } => self.call(func, argc, span)?,
                 Op::Return => {
                     let value = self.pop(span)?;
-                    return Ok(Execution {
-                        value,
-                        steps: self.executed,
-                    });
+                    if let Some(exec) = self.return_to_caller(Some(value)) {
+                        return Ok(exec);
+                    }
                 }
+                Op::ReturnVoid => {
+                    if let Some(exec) = self.return_to_caller(None) {
+                        return Ok(exec);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls `func` with `argc` arguments popped from the current frame.
+    fn call(&mut self, func: usize, argc: usize, span: Span) -> Result<(), VmError> {
+        let Some(callee) = self.program.functions.get(func) else {
+            return Err(self.internal("call to missing function", span));
+        };
+        // Pop arguments (last pushed is the last parameter) and restore order.
+        let mut args = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            args.push(self.pop(span)?);
+        }
+        args.reverse();
+
+        // Depth limit: count the frame we are about to push.
+        if self.saved.len() + 1 >= self.max_call_depth {
+            return Err(trap(TrapKind::CallDepthExceeded, span));
+        }
+
+        // Resume the caller after the call instruction when the callee returns.
+        self.pc += 1;
+
+        let mut locals = build_locals(callee);
+        for (i, value) in args.into_iter().enumerate() {
+            if let Some(slot) = locals.get_mut(i) {
+                *slot = LocalValue::Scalar(Some(value));
+            }
+        }
+
+        let caller_code = std::mem::replace(&mut self.code, &callee.code);
+        let caller_pc = std::mem::replace(&mut self.pc, 0);
+        let caller_stack = std::mem::take(&mut self.stack);
+        let caller_locals = std::mem::replace(&mut self.locals, locals);
+        self.saved.push(SavedFrame {
+            code: caller_code,
+            pc: caller_pc,
+            stack: caller_stack,
+            locals: caller_locals,
+        });
+        Ok(())
+    }
+
+    /// Returns from the current frame, optionally pushing `value` to the caller.
+    /// Returns `Some(Execution)` when the outermost (`main`) frame returns.
+    fn return_to_caller(&mut self, value: Option<i32>) -> Option<Execution> {
+        match self.saved.pop() {
+            None => Some(Execution {
+                value: value.unwrap_or(0),
+                steps: self.executed,
+            }),
+            Some(frame) => {
+                self.code = frame.code;
+                self.pc = frame.pc;
+                self.stack = frame.stack;
+                self.locals = frame.locals;
+                if let Some(v) = value {
+                    self.stack.push(v);
+                }
+                None
             }
         }
     }
@@ -617,7 +718,14 @@ mod tests {
             compile("int main() { int i = 0; while (i < 1000000000) { i = i + 1; } return i; }")
                 .expect("compile");
         verify(&prog).expect("verify");
-        let err = run(&prog, VmConfig { fuel: 1000 }).expect_err("should exhaust");
+        let err = run(
+            &prog,
+            VmConfig {
+                fuel: 1000,
+                ..VmConfig::default()
+            },
+        )
+        .expect_err("should exhaust");
         match err {
             VmError::Trap { kind, .. } => {
                 assert_eq!(kind, TrapKind::FuelExhausted);

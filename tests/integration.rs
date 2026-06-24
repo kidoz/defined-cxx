@@ -156,10 +156,13 @@ fn diagnostic_cases() {
         diagnostic_phase("int main() { /* unterminated"),
         Phase::Lexical
     ); // D-03
-    assert_eq!(diagnostic_phase("int other() {}"), Phase::Parse); // D-04
+    // D-04/D-05: with functions now first-class (0.2.0), a lone non-`main`
+    // function and a duplicate `main` are semantic errors (no `main` / already
+    // defined) rather than parse errors. They are still rejected (exit 2).
+    assert_eq!(diagnostic_phase("int other() {}"), Phase::Semantic); // D-04
     assert_eq!(
         diagnostic_phase("int main() {} int main() {}"),
-        Phase::Parse
+        Phase::Semantic
     ); // D-05
     assert_eq!(diagnostic_phase("int main() { return 1 }"), Phase::Parse); // D-06
     assert_eq!(
@@ -211,12 +214,100 @@ fn diagnostic_cases() {
 #[test]
 fn fuel_exhaustion_is_a_trap() {
     let src = "int main() { int i = 0; while (i < 1000000000) { i = i + 1; } return i; }";
-    match run_source(src, VmConfig { fuel: 100 }) {
+    match run_source(
+        src,
+        VmConfig {
+            fuel: 100,
+            ..VmConfig::default()
+        },
+    ) {
         Err(RunError::Runtime(VmError::Trap { kind, .. })) => {
             assert_eq!(kind, TrapKind::FuelExhausted);
         }
         other => panic!("expected fuel trap, got {other:?}"),
     }
+}
+
+// --- 0.2.0: functions, parameters, calls ---
+
+#[test]
+fn function_call_with_arguments() {
+    let src =
+        "int add(int a, int b) { return a + b; } int main() { return add(2, 3) + add(10, 20); }";
+    assert_eq!(value(src), 35);
+}
+
+#[test]
+fn recursion_factorial() {
+    let src = "int fac(int n) { if (n <= 1) return 1; return n * fac(n - 1); } int main() { return fac(5); }";
+    assert_eq!(value(src), 120);
+}
+
+#[test]
+fn mutual_recursion_even_odd() {
+    let src = "
+        int is_even(int n);
+        int is_odd(int n) { if (n == 0) return 0; return is_even(n - 1); }
+        int is_even(int n) { if (n == 0) return 1; return is_odd(n - 1); }
+        int main() { return is_even(10) + is_odd(7); }";
+    assert_eq!(value(src), 2);
+}
+
+#[test]
+fn void_function_runs() {
+    // A void function with side-effect-free body; main still returns a value.
+    let src = "void noop() { return; } int main() { noop(); return 42; }";
+    assert_eq!(value(src), 42);
+}
+
+#[test]
+fn arguments_are_checked() {
+    // Overflow inside a callee traps just like in main.
+    let src = "int boom(int x) { return x + 1; } int main() { return boom(2147483647); }";
+    assert_eq!(trap(src), TrapKind::SignedOverflow);
+}
+
+#[test]
+fn unbounded_recursion_hits_call_depth() {
+    let src = "int rec(int n) { return rec(n) + 1; } int main() { return rec(0); }";
+    match run_source(src, VmConfig::default()) {
+        Err(RunError::Runtime(VmError::Trap { kind, .. })) => {
+            assert_eq!(kind, TrapKind::CallDepthExceeded);
+        }
+        other => panic!("expected call-depth trap, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_main_is_semantic_error() {
+    assert_eq!(
+        diagnostic_phase("int helper() { return 0; }"),
+        Phase::Semantic
+    );
+}
+
+#[test]
+fn wrong_argument_count_rejected() {
+    assert_eq!(
+        diagnostic_phase("int f(int a) { return a; } int main() { return f(1, 2); }"),
+        Phase::Semantic
+    );
+}
+
+#[test]
+fn non_void_fallthrough_rejected() {
+    assert_eq!(
+        diagnostic_phase("int f(int a) { a = a + 1; } int main() { return f(1); }"),
+        Phase::Semantic
+    );
+}
+
+#[test]
+fn void_value_used_as_int_rejected() {
+    assert_eq!(
+        diagnostic_phase("void f() {} int main() { return f(); }"),
+        Phase::Semantic
+    );
 }
 
 #[test]

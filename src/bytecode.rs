@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 /// A documented implementation limit on array length, in elements.
 pub const MAX_ARRAY_LEN: i64 = 1_000_000;
 
-/// A stable index into [`BytecodeProgram::locals`].
+/// A stable index into a [`Function::locals`] table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalId(pub usize);
 
@@ -49,7 +49,7 @@ pub struct LocalMeta {
 
 /// A bytecode operation.
 ///
-/// Jump targets are instruction indices into [`BytecodeProgram::code`].
+/// Jump targets are instruction indices into the enclosing [`Function::code`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Push a constant `i32`.
@@ -102,16 +102,33 @@ pub enum Op {
     JumpIfFalse(usize),
     /// Pop a value; jump if it is nonzero (true).
     JumpIfTrue(usize),
-    /// Pop the return value and halt.
+    /// Call `func`, consuming `argc` arguments from the stack (leftmost pushed
+    /// first); pushes the callee's return value if it returns one.
+    Call {
+        /// Index into [`BytecodeProgram::functions`].
+        func: usize,
+        /// Number of argument values consumed from the operand stack.
+        argc: usize,
+    },
+    /// Pop the return value and return it to the caller (or halt, for `main`).
     Return,
+    /// Return from a `void` function without a value.
+    ReturnVoid,
 }
 
 impl Op {
     /// The number of operand-stack values this op consumes.
+    ///
+    /// For [`Op::Call`] this is the argument count; the verifier and VM resolve
+    /// the push count (0 or 1) against the callee's return type.
     #[must_use]
     pub fn pops(self) -> usize {
         match self {
-            Op::ConstI32(_) | Op::LoadScalar(_) | Op::ResetLocal(_) | Op::Jump(_) => 0,
+            Op::ConstI32(_)
+            | Op::LoadScalar(_)
+            | Op::ResetLocal(_)
+            | Op::Jump(_)
+            | Op::ReturnVoid => 0,
             Op::Pop
             | Op::ToBool
             | Op::StoreScalar(_)
@@ -132,10 +149,14 @@ impl Op {
             | Op::Le
             | Op::Gt
             | Op::Ge => 2,
+            Op::Call { argc, .. } => argc,
         }
     }
 
     /// The number of operand-stack values this op produces.
+    ///
+    /// Not authoritative for [`Op::Call`] (returns `0` here); the verifier and
+    /// VM use the callee's return type instead.
     #[must_use]
     pub fn pushes(self) -> usize {
         match self {
@@ -144,7 +165,9 @@ impl Op {
             | Op::Jump(_)
             | Op::JumpIfFalse(_)
             | Op::JumpIfTrue(_)
-            | Op::Return => 0,
+            | Op::Return
+            | Op::ReturnVoid
+            | Op::Call { .. } => 0,
             Op::ConstI32(_)
             | Op::ToBool
             | Op::LoadScalar(_)
@@ -169,7 +192,7 @@ impl Op {
     /// Whether control may fall through to the next instruction after this op.
     #[must_use]
     pub fn falls_through(self) -> bool {
-        !matches!(self, Op::Jump(_) | Op::Return)
+        !matches!(self, Op::Jump(_) | Op::Return | Op::ReturnVoid)
     }
 
     /// The explicit jump target of this op, if any (for both conditional and
@@ -209,7 +232,9 @@ impl Op {
             Op::Jump(_) => "jump",
             Op::JumpIfFalse(_) => "jump_if_false",
             Op::JumpIfTrue(_) => "jump_if_true",
+            Op::Call { .. } => "call",
             Op::Return => "return",
+            Op::ReturnVoid => "return_void",
         }
     }
 }
@@ -231,60 +256,87 @@ impl Instr {
     }
 }
 
-/// A complete checked program: immutable local metadata and an instruction
-/// vector. Local order is stable, so the [`dump`](BytecodeProgram::dump) is
-/// deterministic and independent of hash iteration order.
+/// One function's checked code and immutable local metadata.
+///
+/// The first [`arity`](Function::arity) locals are the parameters, in order;
+/// they are initialized from the call arguments, not by a `reset_local`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BytecodeProgram {
+pub struct Function {
+    /// The function name (for the dump and call resolution).
+    pub name: String,
+    /// The number of parameters (the first `arity` entries of `locals`).
+    pub arity: usize,
+    /// Whether the function returns a value (`int`) rather than `void`.
+    pub returns_value: bool,
     /// Local metadata, indexed by [`LocalId`].
     pub locals: Vec<LocalMeta>,
     /// The instruction stream.
     pub code: Vec<Instr>,
 }
 
+/// A complete checked program: a set of functions and the index of `main`.
+///
+/// Function and local order is stable, so the [`dump`](BytecodeProgram::dump) is
+/// deterministic and independent of hash iteration order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BytecodeProgram {
+    /// The functions, in source order.
+    pub functions: Vec<Function>,
+    /// Index into [`functions`](BytecodeProgram::functions) of `int main()`.
+    pub main: usize,
+}
+
 impl BytecodeProgram {
     /// Renders a deterministic, human-readable textual dump.
     ///
-    /// The format lists locals (index, kind, name) then instructions (index,
-    /// mnemonic, operands, source byte range). It never depends on hash-map
-    /// ordering.
+    /// Lists each function (signature, locals, instructions) in order. Never
+    /// depends on hash-map ordering.
     #[must_use]
     pub fn dump(&self) -> String {
         let mut out = String::new();
-        out.push_str("locals:\n");
-        for (i, local) in self.locals.iter().enumerate() {
-            let kind = match local.kind {
-                LocalKind::Scalar => "scalar".to_string(),
-                LocalKind::Array { len } => format!("array[{len}]"),
-            };
-            let _ = writeln!(out, "  {i:>4}: {kind} {}", local.name);
-        }
-        out.push_str("code:\n");
-        for (i, instr) in self.code.iter().enumerate() {
-            let mut line = format!("  {i:>4}  {}", instr.op.mnemonic());
-            match instr.op {
-                Op::ConstI32(v) => {
-                    let _ = write!(line, " {v}");
-                }
-                Op::ResetLocal(l)
-                | Op::LoadScalar(l)
-                | Op::StoreScalar(l)
-                | Op::LoadArray(l)
-                | Op::StoreArray(l) => {
-                    let _ = write!(line, " L{}", l.0);
-                }
-                Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfTrue(t) => {
-                    let _ = write!(line, " -> {t}");
-                }
-                _ => {}
+        for (fi, func) in self.functions.iter().enumerate() {
+            let ret = if func.returns_value { "int" } else { "void" };
+            let marker = if fi == self.main { " [main]" } else { "" };
+            let _ = writeln!(out, "fn {} {}/{}{}", func.name, ret, func.arity, marker);
+            out.push_str("  locals:\n");
+            for (i, local) in func.locals.iter().enumerate() {
+                let kind = match local.kind {
+                    LocalKind::Scalar => "scalar".to_string(),
+                    LocalKind::Array { len } => format!("array[{len}]"),
+                };
+                let param = if i < func.arity { " (param)" } else { "" };
+                let _ = writeln!(out, "    {i:>4}: {kind} {}{param}", local.name);
             }
-            // Pad to a stable column, then append the source byte range.
-            while line.len() < 36 {
-                line.push(' ');
+            out.push_str("  code:\n");
+            for (i, instr) in func.code.iter().enumerate() {
+                let mut line = format!("    {i:>4}  {}", instr.op.mnemonic());
+                match instr.op {
+                    Op::ConstI32(v) => {
+                        let _ = write!(line, " {v}");
+                    }
+                    Op::ResetLocal(l)
+                    | Op::LoadScalar(l)
+                    | Op::StoreScalar(l)
+                    | Op::LoadArray(l)
+                    | Op::StoreArray(l) => {
+                        let _ = write!(line, " L{}", l.0);
+                    }
+                    Op::Jump(t) | Op::JumpIfFalse(t) | Op::JumpIfTrue(t) => {
+                        let _ = write!(line, " -> {t}");
+                    }
+                    Op::Call { func, argc } => {
+                        let name = self.functions.get(func).map_or("?", |f| f.name.as_str());
+                        let _ = write!(line, " {name}/{argc}");
+                    }
+                    _ => {}
+                }
+                while line.len() < 40 {
+                    line.push(' ');
+                }
+                let _ = write!(line, "@{}..{}", instr.span.start, instr.span.end);
+                out.push_str(&line);
+                out.push('\n');
             }
-            let _ = write!(line, "@{}..{}", instr.span.start, instr.span.end);
-            out.push_str(&line);
-            out.push('\n');
         }
         out
     }
@@ -314,21 +366,36 @@ mod tests {
     }
 
     #[test]
+    fn call_pops_argc_and_falls_through() {
+        assert_eq!(Op::Call { func: 0, argc: 2 }.pops(), 2);
+        assert!(Op::Call { func: 0, argc: 2 }.falls_through());
+        assert!(!Op::ReturnVoid.falls_through());
+        assert_eq!(Op::ReturnVoid.pops(), 0);
+    }
+
+    #[test]
     fn dump_is_deterministic() {
         let prog = BytecodeProgram {
-            locals: vec![LocalMeta {
-                kind: LocalKind::Scalar,
-                name: "x".into(),
+            functions: vec![Function {
+                name: "main".into(),
+                arity: 0,
+                returns_value: true,
+                locals: vec![LocalMeta {
+                    kind: LocalKind::Scalar,
+                    name: "x".into(),
+                }],
+                code: vec![
+                    Instr::new(Op::ConstI32(7), Span::new(0, 1)),
+                    Instr::new(Op::StoreScalar(LocalId(0)), Span::new(0, 1)),
+                    Instr::new(Op::Return, Span::new(2, 3)),
+                ],
             }],
-            code: vec![
-                Instr::new(Op::ConstI32(7), Span::new(0, 1)),
-                Instr::new(Op::StoreScalar(LocalId(0)), Span::new(0, 1)),
-                Instr::new(Op::Return, Span::new(2, 3)),
-            ],
+            main: 0,
         };
         let a = prog.dump();
         let b = prog.dump();
         assert_eq!(a, b);
+        assert!(a.contains("fn main int/0 [main]"));
         assert!(a.contains("const 7"));
         assert!(a.contains("store_scalar L0"));
         assert!(a.contains("return"));
