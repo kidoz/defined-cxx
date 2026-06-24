@@ -60,6 +60,8 @@ impl<'a> Lexer<'a> {
             let kind = match b {
                 b'0'..=b'9' => self.lex_number(start)?,
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => self.lex_ident(start),
+                b'\'' => self.lex_char(start)?,
+                b'"' => self.lex_string(start)?,
                 _ => self.lex_punct(start, b)?,
             };
             tokens.push(Token::new(kind, self.span_from(start)));
@@ -148,6 +150,62 @@ impl<'a> Lexer<'a> {
         TokenKind::keyword(text).unwrap_or(TokenKind::Ident)
     }
 
+    /// Scans from just after an opening quote up to and including the matching
+    /// closing `quote`, handling `\`-escapes. A newline or EOF first is an
+    /// unterminated-literal error.
+    fn scan_quoted(&mut self, start: usize, quote: u8) -> Result<(), Diagnostic> {
+        loop {
+            match self.peek() {
+                None | Some(b'\n') => {
+                    return Err(Diagnostic::lexical(
+                        "unterminated character or string literal",
+                        Span::new(start, self.pos),
+                    ));
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    if self.peek().is_none() {
+                        return Err(Diagnostic::lexical(
+                            "unterminated character or string literal",
+                            Span::new(start, self.pos),
+                        ));
+                    }
+                    self.pos += 1;
+                }
+                Some(c) if c == quote => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+    }
+
+    fn lex_char(&mut self, start: usize) -> Result<TokenKind, Diagnostic> {
+        self.pos += 1; // opening `'`
+        self.scan_quoted(start, b'\'')?;
+        let spelling = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
+        decode_char_literal(spelling)
+            .map(TokenKind::CharLit)
+            .map_err(|(off, msg)| Diagnostic::lexical(msg, self.escape_span(start, off)))
+    }
+
+    fn lex_string(&mut self, start: usize) -> Result<TokenKind, Diagnostic> {
+        self.pos += 1; // opening `"`
+        self.scan_quoted(start, b'"')?;
+        let spelling = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
+        // Validate now; the parser re-decodes the bytes from the same span.
+        decode_string_literal(spelling)
+            .map(|_| TokenKind::StrLit)
+            .map_err(|(off, msg)| Diagnostic::lexical(msg, self.escape_span(start, off)))
+    }
+
+    /// A one-byte span at `start + off`, clamped into the literal.
+    fn escape_span(&self, start: usize, off: usize) -> Span {
+        let at = (start + off).min(self.pos);
+        Span::new(at, (at + 1).min(self.pos.max(at)))
+    }
+
     fn lex_punct(&mut self, start: usize, b: u8) -> Result<TokenKind, Diagnostic> {
         // Single-character punctuation and two-character operators.
         let kind = match b {
@@ -225,6 +283,63 @@ fn display_byte(b: u8) -> String {
     } else {
         format!("\\x{b:02x}")
     }
+}
+
+/// Decodes the escapes in `s` (the bytes between quotes) into raw bytes.
+///
+/// `base` is the offset of `s` within the surrounding literal, used to report
+/// error positions. Supports `\n \t \r \\ \" \' \0`.
+fn decode_escapes(s: &str, base: usize) -> Result<Vec<u8>, (usize, String)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            let Some(&e) = bytes.get(i) else {
+                return Err((base + i, "trailing `\\` in literal".to_string()));
+            };
+            let decoded = match e {
+                b'n' => b'\n',
+                b't' => b'\t',
+                b'r' => b'\r',
+                b'\\' => b'\\',
+                b'\'' => b'\'',
+                b'"' => b'"',
+                b'0' => 0,
+                _ => return Err((base + i, format!("unknown escape `\\{}`", e as char))),
+            };
+            out.push(decoded);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a character literal spelling (including the surrounding `'`) into its
+/// signed byte value, or an `(offset, message)` error.
+pub(crate) fn decode_char_literal(spelling: &str) -> Result<i32, (usize, String)> {
+    // `scan_quoted` guarantees an opening and a closing quote.
+    let content = &spelling[1..spelling.len() - 1];
+    let bytes = decode_escapes(content, 1)?;
+    match bytes.len() {
+        0 => Err((0, "empty character literal".to_string())),
+        1 => Ok(i32::from(bytes[0] as i8)),
+        _ => Err((
+            1,
+            "character literal must contain exactly one character".to_string(),
+        )),
+    }
+}
+
+/// Decodes a string-literal spelling (including the surrounding `"`) into its
+/// bytes, or an `(offset, message)` error.
+pub(crate) fn decode_string_literal(spelling: &str) -> Result<Vec<u8>, (usize, String)> {
+    let content = &spelling[1..spelling.len() - 1];
+    decode_escapes(content, 1)
 }
 
 #[cfg(test)]
@@ -345,5 +460,40 @@ mod tests {
     fn spans_point_at_spelling() {
         let toks = tokenize("  42").unwrap();
         assert_eq!(toks[0].span, Span::new(2, 4));
+    }
+
+    #[test]
+    fn char_literals() {
+        assert_eq!(kinds("'a'"), vec![TokenKind::CharLit(97), TokenKind::Eof]);
+        assert_eq!(kinds("'\\n'"), vec![TokenKind::CharLit(10), TokenKind::Eof]);
+        assert_eq!(kinds("'\\0'"), vec![TokenKind::CharLit(0), TokenKind::Eof]);
+        assert_eq!(kinds("'\\''"), vec![TokenKind::CharLit(39), TokenKind::Eof]);
+    }
+
+    #[test]
+    fn bad_char_literals_rejected() {
+        assert!(tokenize("''").is_err()); // empty
+        assert!(tokenize("'ab'").is_err()); // too many
+        assert!(tokenize("'\\q'").is_err()); // unknown escape
+        assert!(tokenize("'a").is_err()); // unterminated
+    }
+
+    #[test]
+    fn string_literals_lex_and_decode() {
+        assert_eq!(kinds("\"hi\""), vec![TokenKind::StrLit, TokenKind::Eof]);
+        assert_eq!(
+            decode_string_literal("\"a\\n\\tb\"").unwrap(),
+            vec![b'a', b'\n', b'\t', b'b']
+        );
+        assert_eq!(
+            decode_string_literal("\"\\\"quoted\\\"\"").unwrap(),
+            b"\"quoted\"".to_vec()
+        );
+    }
+
+    #[test]
+    fn unterminated_string_rejected() {
+        assert!(tokenize("\"oops").is_err());
+        assert!(tokenize("\"line\nbreak\"").is_err());
     }
 }

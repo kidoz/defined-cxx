@@ -310,6 +310,57 @@ fn void_value_used_as_int_rejected() {
     );
 }
 
+// --- 0.2.0: char and string literals ---
+
+#[test]
+fn char_literal_value() {
+    assert_eq!(value("int main() { return 'A'; }"), 65);
+}
+
+#[test]
+fn char_promotes_in_arithmetic() {
+    assert_eq!(value("int main() { return 'a' + 1; }"), 98);
+}
+
+#[test]
+fn char_variable_and_param() {
+    assert_eq!(value("int main() { char c = 'z'; return c; }"), 122);
+    assert_eq!(
+        value("int ord(char c) { return c; } int main() { return ord('!'); }"),
+        33
+    );
+}
+
+#[test]
+fn char_returning_function() {
+    assert_eq!(
+        value("char first() { return 'Q'; } int main() { return first(); }"),
+        81
+    );
+}
+
+#[test]
+fn escape_in_char_literal() {
+    assert_eq!(value("int main() { return '\\n'; }"), 10);
+}
+
+#[test]
+fn char_array_rejected() {
+    assert_eq!(
+        diagnostic_phase("int main() { char a[3]; }"),
+        Phase::Semantic
+    );
+}
+
+#[test]
+fn string_literal_use_rejected_for_now() {
+    // Until <iostream> support lands, a string literal cannot be used as a value.
+    assert_eq!(
+        diagnostic_phase("int main() { return \"hi\"; }"),
+        Phase::Semantic
+    );
+}
+
 #[test]
 fn determinism_across_runs() {
     let src = "int main() { int i = 0; while (i < 100) { i = i + 1; } return i; }";

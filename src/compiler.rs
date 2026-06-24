@@ -119,6 +119,9 @@ struct FnCompiler<'a> {
     sigs: &'a HashMap<String, FnSig>,
     ret: Type,
     locals: Vec<LocalMeta>,
+    /// The declared source type of each local, parallel to `locals` (used for
+    /// `char` vs `int` value typing).
+    local_types: Vec<Type>,
     scopes: Vec<HashMap<String, LocalId>>,
     code: Vec<Instr>,
 }
@@ -129,6 +132,7 @@ impl<'a> FnCompiler<'a> {
             sigs,
             ret,
             locals: Vec::new(),
+            local_types: Vec::new(),
             scopes: Vec::new(),
             code: Vec::new(),
         }
@@ -139,7 +143,7 @@ impl<'a> FnCompiler<'a> {
         // Parameters are the first locals; they are initialized by the caller,
         // so they receive no `reset_local`.
         for param in &func.params {
-            self.declare(&param.name, LocalKind::Scalar, param.name_span)?;
+            self.declare(param.ty, &param.name, LocalKind::Scalar, param.name_span)?;
         }
         let arity = func.params.len();
 
@@ -149,11 +153,12 @@ impl<'a> FnCompiler<'a> {
         }
         self.exit_scope();
 
-        let returns_value = self.ret == Type::Int;
+        let returns_value = self.ret != Type::Void;
         if returns_value {
-            // Non-`main` `int` functions must return on every path; `main` is
-            // exempt and returns 0 on fallthrough. The trailing `return 0` is a
-            // structural terminator (unreachable when the check above passes).
+            // Non-`main` value-returning functions must return on every path;
+            // `main` is exempt and returns 0 on fallthrough. The trailing
+            // `return 0` is a structural terminator (unreachable when the check
+            // above passes).
             if func.name != "main" && !always_returns(body) {
                 return Err(Diagnostic::semantic(
                     format!(
@@ -210,9 +215,15 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    /// Declares a new local in the current scope, rejecting same-scope
-    /// redeclaration. Returns its fresh [`LocalId`].
-    fn declare(&mut self, name: &str, kind: LocalKind, span: Span) -> Result<LocalId, Diagnostic> {
+    /// Declares a new local of source type `ty` in the current scope, rejecting
+    /// same-scope redeclaration. Returns its fresh [`LocalId`].
+    fn declare(
+        &mut self,
+        ty: Type,
+        name: &str,
+        kind: LocalKind,
+        span: Span,
+    ) -> Result<LocalId, Diagnostic> {
         let Some(scope) = self.scopes.last_mut() else {
             return Err(Diagnostic::new(
                 crate::diagnostic::Phase::Codegen,
@@ -231,17 +242,20 @@ impl<'a> FnCompiler<'a> {
             kind,
             name: name.to_string(),
         });
+        self.local_types.push(ty);
         scope.insert(name.to_string(), id);
         Ok(id)
     }
 
-    /// Resolves a name to its local, searching scopes innermost-first.
-    fn resolve(&self, name: &str, span: Span) -> Result<(LocalId, LocalKind), Diagnostic> {
+    /// Resolves a name to its local id, kind, and declared source type,
+    /// searching scopes innermost-first.
+    fn resolve(&self, name: &str, span: Span) -> Result<(LocalId, LocalKind, Type), Diagnostic> {
         for scope in self.scopes.iter().rev() {
             if let Some(&id) = scope.get(name)
                 && let Some(meta) = self.locals.get(id.0)
             {
-                return Ok((id, meta.kind));
+                let ty = self.local_types.get(id.0).copied().unwrap_or(Type::Int);
+                return Ok((id, meta.kind, ty));
             }
         }
         Err(Diagnostic::semantic(
@@ -263,10 +277,11 @@ impl<'a> FnCompiler<'a> {
                 Ok(())
             }
             StmtKind::DeclScalar {
+                ty,
                 name,
                 name_span,
                 init,
-            } => self.lower_decl_scalar(name, *name_span, init.as_ref()),
+            } => self.lower_decl_scalar(*ty, name, *name_span, init.as_ref()),
             StmtKind::DeclArray {
                 name,
                 name_span,
@@ -277,8 +292,9 @@ impl<'a> FnCompiler<'a> {
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(e) => {
                 let ty = self.lower_expr(e)?;
-                // A `void` call leaves nothing on the stack; only discard a value.
-                if ty == Type::Int {
+                // `int`/`char` expressions leave a value on the stack; a `void`
+                // call leaves nothing. Discard only an actual value.
+                if matches!(ty, Type::Int | Type::Char) {
                     self.emit(Op::Pop, e.span);
                 }
                 Ok(())
@@ -296,16 +312,17 @@ impl<'a> FnCompiler<'a> {
 
     fn lower_decl_scalar(
         &mut self,
+        ty: Type,
         name: &str,
         name_span: Span,
         init: Option<&Expr>,
     ) -> Result<(), Diagnostic> {
-        let id = self.declare(name, LocalKind::Scalar, name_span)?;
+        let id = self.declare(ty, name, LocalKind::Scalar, name_span)?;
         // Each time control reaches the declaration, restart the lifetime.
         self.emit(Op::ResetLocal(id), name_span);
         if let Some(expr) = init {
-            let ty = self.lower_expr(expr)?;
-            self.expect_int(ty, expr.span)?;
+            let init_ty = self.lower_expr(expr)?;
+            self.expect_value(init_ty, expr.span)?;
             self.emit(Op::StoreScalar(id), name_span);
             // Discard the stored value pushed back by `store_scalar`.
             self.emit(Op::Pop, name_span);
@@ -334,7 +351,7 @@ impl<'a> FnCompiler<'a> {
             ));
         }
         let len = len as usize;
-        let id = self.declare(name, LocalKind::Array { len }, name_span)?;
+        let id = self.declare(Type::Int, name, LocalKind::Array { len }, name_span)?;
         self.emit(Op::ResetLocal(id), name_span);
 
         if let Some(elems) = init {
@@ -353,7 +370,7 @@ impl<'a> FnCompiler<'a> {
             for (i, elem) in elems.iter().enumerate() {
                 self.emit(Op::ConstI32(i as i32), elem.span);
                 let ty = self.lower_expr(elem)?;
-                self.expect_int(ty, elem.span)?;
+                self.expect_value(ty, elem.span)?;
                 self.emit(Op::StoreArray(id), elem.span);
                 self.emit(Op::Pop, elem.span);
             }
@@ -370,7 +387,7 @@ impl<'a> FnCompiler<'a> {
     fn lower_assign(&mut self, target: &LValue, value: &Expr) -> Result<(), Diagnostic> {
         match target {
             LValue::Scalar { name, span } => {
-                let (id, kind) = self.resolve(name, *span)?;
+                let (id, kind, _) = self.resolve(name, *span)?;
                 if let LocalKind::Array { .. } = kind {
                     return Err(Diagnostic::semantic(
                         format!("`{name}` is an array and cannot be assigned as a scalar"),
@@ -378,7 +395,7 @@ impl<'a> FnCompiler<'a> {
                     ));
                 }
                 let ty = self.lower_expr(value)?;
-                self.expect_int(ty, value.span)?;
+                self.expect_value(ty, value.span)?;
                 self.emit(Op::StoreScalar(id), *span);
                 self.emit(Op::Pop, *span);
                 Ok(())
@@ -388,7 +405,7 @@ impl<'a> FnCompiler<'a> {
                 name_span,
                 index,
             } => {
-                let (id, kind) = self.resolve(name, *name_span)?;
+                let (id, kind, _) = self.resolve(name, *name_span)?;
                 if let LocalKind::Scalar = kind {
                     return Err(Diagnostic::semantic(
                         format!("`{name}` is a scalar and cannot be indexed"),
@@ -396,9 +413,9 @@ impl<'a> FnCompiler<'a> {
                     ));
                 }
                 let idx_ty = self.lower_expr(index)?;
-                self.expect_int(idx_ty, index.span)?;
+                self.expect_value(idx_ty, index.span)?;
                 let val_ty = self.lower_expr(value)?;
-                self.expect_int(val_ty, value.span)?;
+                self.expect_value(val_ty, value.span)?;
                 self.emit(Op::StoreArray(id), *name_span);
                 self.emit(Op::Pop, *name_span);
                 Ok(())
@@ -409,22 +426,23 @@ impl<'a> FnCompiler<'a> {
     /// Lowers `return;` or `return expr;`, checking it against the function's
     /// declared return type.
     fn lower_return(&mut self, value: Option<&Expr>, span: Span) -> Result<(), Diagnostic> {
-        match (self.ret, value) {
-            (Type::Int, Some(e)) => {
+        let returns_value = self.ret != Type::Void;
+        match (returns_value, value) {
+            (true, Some(e)) => {
                 let ty = self.lower_expr(e)?;
-                self.expect_int(ty, e.span)?;
+                self.expect_value(ty, e.span)?;
                 self.emit(Op::Return, e.span);
             }
-            (Type::Int, None) => {
+            (true, None) => {
                 return Err(Diagnostic::semantic(
                     "a non-void function must return a value",
                     span,
                 ));
             }
-            (Type::Void, None) => {
+            (false, None) => {
                 self.emit(Op::ReturnVoid, span);
             }
-            (Type::Void, Some(e)) => {
+            (false, Some(e)) => {
                 return Err(Diagnostic::semantic(
                     "a `void` function cannot return a value",
                     e.span,
@@ -441,7 +459,7 @@ impl<'a> FnCompiler<'a> {
         else_branch: Option<&Stmt>,
     ) -> Result<(), Diagnostic> {
         let ty = self.lower_expr(cond)?;
-        self.expect_int(ty, cond.span)?;
+        self.expect_value(ty, cond.span)?;
         let jf = self.emit(Op::JumpIfFalse(usize::MAX), cond.span);
         self.lower_stmt(then_branch)?;
         if let Some(els) = else_branch {
@@ -461,7 +479,7 @@ impl<'a> FnCompiler<'a> {
     fn lower_while(&mut self, cond: &Expr, body: &Stmt) -> Result<(), Diagnostic> {
         let top = self.here();
         let ty = self.lower_expr(cond)?;
-        self.expect_int(ty, cond.span)?;
+        self.expect_value(ty, cond.span)?;
         let jf = self.emit(Op::JumpIfFalse(usize::MAX), cond.span);
         self.lower_stmt(body)?;
         self.emit(Op::Jump(top), cond.span);
@@ -479,12 +497,20 @@ impl<'a> FnCompiler<'a> {
                 self.emit(Op::ConstI32(value), expr.span);
                 Ok(Type::Int)
             }
+            ExprKind::Char(v) => {
+                self.emit(Op::ConstI32(*v), expr.span);
+                Ok(Type::Char)
+            }
+            ExprKind::Str(_) => Err(Diagnostic::semantic(
+                "string literals are only supported as `std::cout <<` operands",
+                expr.span,
+            )),
             ExprKind::Bool(b) => {
                 self.emit(Op::ConstI32(i32::from(*b)), expr.span);
                 Ok(Type::Int)
             }
             ExprKind::Var(name) => {
-                let (id, kind) = self.resolve(name, expr.span)?;
+                let (id, kind, var_ty) = self.resolve(name, expr.span)?;
                 if let LocalKind::Array { .. } = kind {
                     return Err(Diagnostic::semantic(
                         format!("`{name}` is an array and cannot be used as a scalar value"),
@@ -492,10 +518,11 @@ impl<'a> FnCompiler<'a> {
                     ));
                 }
                 self.emit(Op::LoadScalar(id), expr.span);
-                Ok(Type::Int)
+                // A scalar local carries its declared type (`int` or `char`).
+                Ok(var_ty)
             }
             ExprKind::Index { name, index } => {
-                let (id, kind) = self.resolve(name, expr.span)?;
+                let (id, kind, _) = self.resolve(name, expr.span)?;
                 if let LocalKind::Scalar = kind {
                     return Err(Diagnostic::semantic(
                         format!("`{name}` is a scalar and cannot be indexed"),
@@ -503,7 +530,7 @@ impl<'a> FnCompiler<'a> {
                     ));
                 }
                 let idx_ty = self.lower_expr(index)?;
-                self.expect_int(idx_ty, index.span)?;
+                self.expect_value(idx_ty, index.span)?;
                 self.emit(Op::LoadArray(id), expr.span);
                 Ok(Type::Int)
             }
@@ -549,7 +576,7 @@ impl<'a> FnCompiler<'a> {
         };
         for arg in args {
             let ty = self.lower_expr(arg)?;
-            self.expect_int(ty, arg.span)?;
+            self.expect_value(ty, arg.span)?;
         }
         self.emit(
             Op::Call {
@@ -566,7 +593,7 @@ impl<'a> FnCompiler<'a> {
             UnOp::Pos => {
                 // Identity; operand is already a valid `i32`.
                 let ty = self.lower_expr(operand)?;
-                self.expect_int(ty, operand.span)
+                self.expect_value(ty, operand.span)
             }
             UnOp::Neg => {
                 // Documented boundary: `-2147483648` is the only way to spell INT_MIN.
@@ -577,14 +604,14 @@ impl<'a> FnCompiler<'a> {
                     return Ok(());
                 }
                 let ty = self.lower_expr(operand)?;
-                self.expect_int(ty, operand.span)?;
+                self.expect_value(ty, operand.span)?;
                 self.emit(Op::Neg, span);
                 Ok(())
             }
             UnOp::Not => {
                 // `!x` == `(x == 0)`, normalized to 0/1.
                 let ty = self.lower_expr(operand)?;
-                self.expect_int(ty, operand.span)?;
+                self.expect_value(ty, operand.span)?;
                 self.emit(Op::ConstI32(0), span);
                 self.emit(Op::Eq, span);
                 Ok(())
@@ -614,9 +641,9 @@ impl<'a> FnCompiler<'a> {
             | BinOp::Eq
             | BinOp::Ne => {
                 let lt = self.lower_expr(lhs)?;
-                self.expect_int(lt, lhs.span)?;
+                self.expect_value(lt, lhs.span)?;
                 let rt = self.lower_expr(rhs)?;
-                self.expect_int(rt, rhs.span)?;
+                self.expect_value(rt, rhs.span)?;
                 let machine_op = match op {
                     BinOp::Mul => Op::Mul,
                     BinOp::Div => Op::Div,
@@ -641,10 +668,10 @@ impl<'a> FnCompiler<'a> {
     /// Lowers `lhs && rhs` with short-circuit control flow, result in `{0, 1}`.
     fn lower_and(&mut self, lhs: &Expr, rhs: &Expr, span: Span) -> Result<(), Diagnostic> {
         let lt = self.lower_expr(lhs)?;
-        self.expect_int(lt, lhs.span)?;
+        self.expect_value(lt, lhs.span)?;
         let jf = self.emit(Op::JumpIfFalse(usize::MAX), span);
         let rt = self.lower_expr(rhs)?;
-        self.expect_int(rt, rhs.span)?;
+        self.expect_value(rt, rhs.span)?;
         self.emit(Op::ToBool, span);
         let jend = self.emit(Op::Jump(usize::MAX), span);
         let false_label = self.here();
@@ -658,10 +685,10 @@ impl<'a> FnCompiler<'a> {
     /// Lowers `lhs || rhs` with short-circuit control flow, result in `{0, 1}`.
     fn lower_or(&mut self, lhs: &Expr, rhs: &Expr, span: Span) -> Result<(), Diagnostic> {
         let lt = self.lower_expr(lhs)?;
-        self.expect_int(lt, lhs.span)?;
+        self.expect_value(lt, lhs.span)?;
         let jt = self.emit(Op::JumpIfTrue(usize::MAX), span);
         let rt = self.lower_expr(rhs)?;
-        self.expect_int(rt, rhs.span)?;
+        self.expect_value(rt, rhs.span)?;
         self.emit(Op::ToBool, span);
         let jend = self.emit(Op::Jump(usize::MAX), span);
         let true_label = self.here();
@@ -672,16 +699,19 @@ impl<'a> FnCompiler<'a> {
         Ok(())
     }
 
-    /// Requires `ty` to be `int`; rejects a `void` value used where one is
-    /// needed.
-    fn expect_int(&self, ty: Type, span: Span) -> Result<(), Diagnostic> {
-        if ty == Type::Int {
-            Ok(())
-        } else {
-            Err(Diagnostic::semantic(
-                "expected an `int` value, but this expression has type `void`",
+    /// Requires `ty` to be an integer value (`int` or `char`, which promotes to
+    /// `int`); rejects `void` and `const char*` where a value is needed.
+    fn expect_value(&self, ty: Type, span: Span) -> Result<(), Diagnostic> {
+        match ty {
+            Type::Int | Type::Char => Ok(()),
+            Type::Void => Err(Diagnostic::semantic(
+                "expected an integer value, but this expression has type `void`",
                 span,
-            ))
+            )),
+            Type::ConstCharPtr => Err(Diagnostic::semantic(
+                "expected an integer value, but this is a string (`const char*`)",
+                span,
+            )),
         }
     }
 }

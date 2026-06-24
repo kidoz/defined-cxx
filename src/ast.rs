@@ -16,8 +16,13 @@ use crate::span::Span;
 pub enum Type {
     /// Signed 32-bit `int`.
     Int,
+    /// `char`: an integer character value that promotes to `int` in arithmetic.
+    Char,
     /// `void` (no value); valid as a return type only.
     Void,
+    /// `const char*`: an opaque string-literal handle usable only as an output
+    /// (`std::cout <<`) operand. Not a general pointer.
+    ConstCharPtr,
 }
 
 /// A function parameter.
@@ -121,6 +126,10 @@ impl Expr {
 pub enum ExprKind {
     /// A decimal integer-literal magnitude (`0..=2147483648`).
     Int(i64),
+    /// A character literal's decoded byte value, of type `char`.
+    Char(i32),
+    /// A string literal's decoded bytes, of type `const char*`.
+    Str(Vec<u8>),
     /// `true` or `false`.
     Bool(bool),
     /// A scalar variable read.
@@ -200,8 +209,10 @@ impl Stmt {
 pub enum StmtKind {
     /// A nested block `{ ... }`.
     Block(Vec<Stmt>),
-    /// A scalar declaration `int name (= init)?;`.
+    /// A scalar declaration `int name (= init)?;` or `char name (= init)?;`.
     DeclScalar {
+        /// The declared scalar type (`int` or `char`).
+        ty: Type,
         /// The declared name.
         name: String,
         /// The span of the name.

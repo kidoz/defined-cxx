@@ -96,12 +96,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses one type keyword (`int` or `void`).
+    /// Parses one type keyword (`int`, `char`, or `void`).
     fn parse_type(&mut self) -> Result<Type, Diagnostic> {
         match self.kind() {
             TokenKind::KwInt => {
                 self.bump();
                 Ok(Type::Int)
+            }
+            TokenKind::KwChar => {
+                self.bump();
+                Ok(Type::Char)
             }
             TokenKind::KwVoid => {
                 self.bump();
@@ -109,7 +113,7 @@ impl<'a> Parser<'a> {
             }
             other => Err(Diagnostic::parse(
                 format!(
-                    "expected a type (`int` or `void`), found {}",
+                    "expected a type (`int`, `char`, or `void`), found {}",
                     other.describe()
                 ),
                 self.span(),
@@ -205,7 +209,7 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         match self.kind() {
             TokenKind::LBrace => self.parse_block(),
-            TokenKind::KwInt => self.parse_declaration(),
+            TokenKind::KwInt | TokenKind::KwChar => self.parse_declaration(),
             TokenKind::KwReturn => self.parse_return(),
             TokenKind::KwIf => self.parse_if(),
             TokenKind::KwWhile => self.parse_while(),
@@ -224,11 +228,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_declaration(&mut self) -> Result<Stmt, Diagnostic> {
-        let kw = self.bump().span; // `int`
+        let kw = self.span();
+        let ty = self.parse_type()?; // `int` or `char`
         let name_tok = self.expect(TokenKind::Ident, "an identifier")?;
         let name = self.text(name_tok.span).to_string();
 
         if self.at(TokenKind::LBracket) {
+            // Only `int` arrays are supported in this version.
+            if ty != Type::Int {
+                return Err(Diagnostic::semantic(
+                    "only `int` arrays are supported",
+                    name_tok.span,
+                ));
+            }
             self.bump();
             let len_tok = self.peek();
             let TokenKind::Int(len) = len_tok.kind else {
@@ -265,14 +277,14 @@ impl<'a> Parser<'a> {
             self.bump();
             if self.at(TokenKind::LBrace) {
                 return Err(Diagnostic::semantic(
-                    "a scalar `int` cannot use a braced initializer",
+                    "a scalar cannot use a braced initializer",
                     self.span(),
                 ));
             }
             Some(self.parse_expr()?)
         } else if self.at(TokenKind::LBrace) {
             return Err(Diagnostic::semantic(
-                "a scalar `int` cannot use a braced initializer",
+                "a scalar cannot use a braced initializer",
                 self.span(),
             ));
         } else {
@@ -281,6 +293,7 @@ impl<'a> Parser<'a> {
         let semi = self.expect(TokenKind::Semicolon, "`;`")?;
         Ok(Stmt::new(
             StmtKind::DeclScalar {
+                ty,
                 name,
                 name_span: name_tok.span,
                 init,
@@ -523,6 +536,17 @@ impl<'a> Parser<'a> {
             TokenKind::Int(v) => {
                 self.bump();
                 Ok(Expr::new(ExprKind::Int(v), tok.span))
+            }
+            TokenKind::CharLit(v) => {
+                self.bump();
+                Ok(Expr::new(ExprKind::Char(v), tok.span))
+            }
+            TokenKind::StrLit => {
+                self.bump();
+                // The lexer already validated the literal; decode its bytes.
+                let bytes = crate::lexer::decode_string_literal(self.text(tok.span))
+                    .map_err(|(_, msg)| Diagnostic::parse(msg, tok.span))?;
+                Ok(Expr::new(ExprKind::Str(bytes), tok.span))
             }
             TokenKind::KwTrue => {
                 self.bump();

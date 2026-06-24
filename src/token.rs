@@ -30,12 +30,18 @@ pub enum TokenKind {
     // Literals and identifiers.
     /// A decimal integer literal magnitude (always `>= 0`, `<= 2147483648`).
     Int(i64),
+    /// A character literal, carrying its decoded byte value (`'a'`, `'\n'`).
+    CharLit(i32),
+    /// A string literal `"..."`; its decoded bytes are read from the span.
+    StrLit,
     /// An identifier `[A-Za-z_][A-Za-z0-9_]*` that is not a keyword.
     Ident,
 
     // Keywords.
     /// `int`
     KwInt,
+    /// `char`
+    KwChar,
     /// `void`
     KwVoid,
     /// `return`
@@ -111,6 +117,7 @@ impl TokenKind {
     pub fn keyword(text: &str) -> Option<TokenKind> {
         Some(match text {
             "int" => TokenKind::KwInt,
+            "char" => TokenKind::KwChar,
             "void" => TokenKind::KwVoid,
             "return" => TokenKind::KwReturn,
             "if" => TokenKind::KwIf,
@@ -127,8 +134,11 @@ impl TokenKind {
     pub fn describe(self) -> &'static str {
         match self {
             TokenKind::Int(_) => "integer literal",
+            TokenKind::CharLit(_) => "character literal",
+            TokenKind::StrLit => "string literal",
             TokenKind::Ident => "identifier",
             TokenKind::KwInt => "`int`",
+            TokenKind::KwChar => "`char`",
             TokenKind::KwVoid => "`void`",
             TokenKind::KwReturn => "`return`",
             TokenKind::KwIf => "`if`",
